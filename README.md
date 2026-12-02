@@ -13,7 +13,7 @@ stress_test_full/
 ├── stress_test.sh          # 压测核心（stress-ng 优先，自动回退 GNU stress）
 ├── monitor.sh              # 监控（每 10s 采集 CPU/内存/温度/功耗/ECC 计数 → CSV）
 ├── generate_report.py      # 报告生成（纯标准库，输出 HTML 图表报告）
-├── rpms/                   # 28 个离线 RPM（编译工具链 + 全部依赖 + edac-util，内网可用；stress-ng 仅作兜底）
+├── rpms/                   # 29 个离线 RPM（编译工具链 + 全部依赖 + edac-util，内网可用；stress-ng 仅作兜底）
 ├── src/
 │   └── stress-ng-0.20.01.tar.gz   # 源码包（默认版本，安装时自动编译）
 └── SHA256SUMS.txt          # 全部文件 SHA-256 校验清单
@@ -52,7 +52,7 @@ sudo bash run_all.sh          # 回车默认 24h，也可输入 12h / 30m / 2d �
 
 ---
 
-## 三、依赖包清单（rpms/ 内 28 个）
+## 三、依赖包清单（rpms/ 内 29 个）
 
 ### 编译工具链（源码编译 stress-ng 0.20.01 必需，14 个）
 
@@ -83,9 +83,11 @@ sudo bash run_all.sh          # 回车默认 24h，也可输入 12h / 30m / 2d �
 | `lm_sensors` + `lm_sensors-libs` | 温度监控 | 可选 |
 | `ipmitool` | 功耗/温度（BMC） | 可选 |
 | `dmidecode` | 序列号读取 / lm_sensors 依赖 | 可选 |
-| `edac-utils` + `edac-util` + `sysfsutils` | `edac-util -s/-v` 快速核对 EDAC CE/UE（与 monitor.sh 的 sysfs 直读交叉验证） | 可选 |
+| `edac-utils` + `edac-util` + `libedac` + `sysfsutils` | `edac-util -s/-v` 快速核对 EDAC CE/UE（与 monitor.sh 的 sysfs 直读交叉验证） | 可选 |
 
 > `generate_report.py` 纯标准库，无三方依赖；`top/free/nproc/awk` 系统自带。
+>
+> edac-util 依赖链（EPEL8 0.18 起拆分）：`sysfsutils`（提供 `libsysfs.so.2`）→ `libedac`（提供 `libedac.so.1`）→ `edac-util`（命令行）→ `edac-utils`（元包）。**v2.8 曾漏带 `libedac`，导致 `rpm -ivh` 报 `libedac.so.1()(64bit) is needed by`；v2.9 已补齐。**
 >
 > edac-util 用法（v2.8 起随离线包提供，来源 EPEL8 0.18-27）：
 >
@@ -503,6 +505,7 @@ CSV 元数据同时写入 `# edac_available: 0/1` 与 `# edac_mc_count`，
 | v2.6 | 2026-10-20 | **修复采样间隔退化（10s → 139s）**：功耗改走 `ipmitool dcmi power reading`（单请求）+ 每条采集命令硬超时 `_tmo`（`-s KILL`）+ 采集方式落盘缓存 + 每轮采集耗时告警并指名慢环节。顺带修复 `cs_rate` 用固定 `INTERVAL` 做除数导致间隔退化时虚高 14 倍。报告端新增：稳态窗口统计（剔除首尾空载点，`--no-steady` 可关）、`--stress-log` 抽取 bogo ops / passed / failed 成卡片、`--base-freq` 及读不到基频时改判「无法判定」 |
 | v2.7 | 2026-11-19 | **无网络时在线安装等待过长的限制**：新增连通性预探测 `net_available()`（纯 bash `/dev/tcp`，不依赖 curl），探测失败直接跳过全部在线 `dnf/yum` 尝试；`_dnf`/`_yum` 包装统一附加 `--setopt=timeout/retries` 压缩单请求耗时；新增 `OFFLINE_ONLY=1` 显式纯内网开关。实测离线机 `install_from_offline` 全程从分钟级降至 ~3.5s |
 | v2.8 | 2026-11-30 | **离线包新增 edac-util**：`rpms/` 加入 `edac-utils` + `edac-util` 0.18-27（EPEL8）与依赖 `sysfsutils` 2.1.0-25（Rocky AppStream），提供 `edac-util -s/-v` 与 monitor.sh 的 sysfs 直读做交叉验证；`install_from_offline` 按目录自动扫描，无需改代码 |
+| v2.9 | 2026-12-02 | **补齐 edac-util 缺失的底层库 `libedac`**：EPEL8 自 0.18-18 起把 edac-utils 拆包，`edac-util` 依赖 `libedac.so.1`（由 `libedac-0.18-27` 提供，再依赖 `sysfsutils` 的 `libsysfs.so.2`）。v2.8 漏带该库导致现场 `rpm -ivh` 报 `libedac.so.1()(64bit) is needed by`。现补齐 `libedac-0.18-27.el8.x86_64.rpm`（29 个），依赖链 sysfsutils → libedac → edac-util → edac-utils 闭环 |
 
 ### v2.7 新增环境变量（run_all.sh，网络安装限制）
 
