@@ -24,6 +24,24 @@
 
 set -euo pipefail
 
+#--- 中文 locale 自愈 (v3.0): 终端 locale 为 C/POSIX 时, bash 会把 UTF-8 中文提示
+#    按单字节解释导致乱码。当前非 UTF-8 时切到 C.UTF-8 (glibc 2.28+ 内置, RHEL8 自带),
+#    已设 UTF-8 则尊重用户设置, 不覆盖。---
+_ensure_utf8_locale() {
+    case "${LC_ALL:-${LANG:-}}" in
+        *UTF-8*|*utf8*|*UTF8*|*utf-8*) return 0 ;;
+    esac
+    local cand
+    for cand in C.UTF-8 C.utf8 zh_CN.UTF-8 en_US.UTF-8; do
+        if locale -a 2>/dev/null | grep -qiFx "$cand"; then
+            export LANG="$cand" LC_ALL="$cand"
+            return 0
+        fi
+    done
+    export LANG=C.UTF-8 LC_ALL=C.UTF-8
+}
+_ensure_utf8_locale
+
 #------------------------------- 配置区 ---------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LOG_DIR="${LOG_DIR:-/var/log/stress_test}"     # 可覆盖: 便于非 root 环境自测

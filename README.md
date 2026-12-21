@@ -10,6 +10,7 @@
 ```
 stress_test_full/
 ├── run_all.sh              # 一键主控：装依赖 → 环境检查 → 压测+监控 → 出报告
+├── install.sh              # 独立一键安装：只装依赖（含 EDAC 工具链），不跑压测 (v3.0 新增)
 ├── stress_test.sh          # 压测核心（stress-ng 优先，自动回退 GNU stress）
 ├── monitor.sh              # 监控（每 10s 采集 CPU/内存/温度/功耗/ECC 计数 → CSV）
 ├── generate_report.py      # 报告生成（纯标准库，输出 HTML 图表报告）
@@ -49,6 +50,37 @@ sudo bash run_all.sh          # 回车默认 24h，也可输入 12h / 30m / 2d �
 > ```bash
 > sudo OFFLINE_ONLY=1 bash run_all.sh 24 -d
 > ```
+
+### 独立一键安装（v3.0 新增）
+
+若只需装依赖、不跑压测（例如现场先把 EDAC 工具链装好，用 `edac-util` 核对 CE/UE 基线），
+用独立的 `install.sh`：
+
+```bash
+sudo bash install.sh --check          # 先看各依赖状态, 不安装
+sudo bash install.sh --edac-only      # 只装 EDAC 工具链 (现场快速修复 edac-util 依赖)
+sudo bash install.sh                  # 全量离线安装 (交互确认)
+sudo bash install.sh --offline        # 纯内网, 跳过一切在线尝试
+```
+
+> **EDAC 工具链依赖链**（EPEL8 自 0.18-18 起拆分，顺序不能乱）：
+> `sysfsutils`(提供 `libsysfs.so.2`) → `libedac`(提供 `libedac.so.1`) → `edac-util`(命令行) → `edac-utils`(元包)。
+> 缺 `libedac` 会报 `libedac.so.1()(64bit) is needed by`（v2.8 曾漏带，v2.9 补齐）。
+> `install.sh --edac-only` 严格按此顺序强装并自动跑 `edac-util -s` 验证。
+
+### 中文提示乱码修复（v3.0）
+
+旧版在终端 locale 为 `C`/`POSIX` 时，`read -p` / `echo` 的中文提示会显示成乱码
+（bash 把 UTF-8 中文字节按单字节解释）。v3.0 起 `run_all.sh` 与 `install.sh`
+开头自动做 locale 自愈：当前非 UTF-8 时切到 `C.UTF-8`（glibc 2.28+ 内置，RHEL8 自带），
+已设 UTF-8 则尊重用户设置不覆盖。若个别极老系统无 `C.UTF-8`，也可手动：
+
+```bash
+export LANG=C.UTF-8 LC_ALL=C.UTF-8
+# 或确认终端模拟器 (Xshell/SecureCRT/iTerm2) 编码设为 UTF-8
+```
+
+> 该修复只影响脚本向终端打印的提示，不改监控 CSV 与 HTML 报告（二者本就是 UTF-8）。
 
 ---
 
@@ -506,6 +538,18 @@ CSV 元数据同时写入 `# edac_available: 0/1` 与 `# edac_mc_count`，
 | v2.7 | 2026-11-19 | **无网络时在线安装等待过长的限制**：新增连通性预探测 `net_available()`（纯 bash `/dev/tcp`，不依赖 curl），探测失败直接跳过全部在线 `dnf/yum` 尝试；`_dnf`/`_yum` 包装统一附加 `--setopt=timeout/retries` 压缩单请求耗时；新增 `OFFLINE_ONLY=1` 显式纯内网开关。实测离线机 `install_from_offline` 全程从分钟级降至 ~3.5s |
 | v2.8 | 2026-11-30 | **离线包新增 edac-util**：`rpms/` 加入 `edac-utils` + `edac-util` 0.18-27（EPEL8）与依赖 `sysfsutils` 2.1.0-25（Rocky AppStream），提供 `edac-util -s/-v` 与 monitor.sh 的 sysfs 直读做交叉验证；`install_from_offline` 按目录自动扫描，无需改代码 |
 | v2.9 | 2026-12-02 | **补齐 edac-util 缺失的底层库 `libedac`**：EPEL8 自 0.18-18 起把 edac-utils 拆包，`edac-util` 依赖 `libedac.so.1`（由 `libedac-0.18-27` 提供，再依赖 `sysfsutils` 的 `libsysfs.so.2`）。v2.8 漏带该库导致现场 `rpm -ivh` 报 `libedac.so.1()(64bit) is needed by`。现补齐 `libedac-0.18-27.el8.x86_64.rpm`（29 个），依赖链 sysfsutils → libedac → edac-util → edac-utils 闭环 |
+| v3.0 | 2026-12-21 | **新增独立一键安装脚本 `install.sh`**（只装依赖不跑压测，支持 `--check`/`--edac-only`/`--offline`，EDAC 链按依赖顺序强装并自动 `edac-util -s` 验证）；**修复脚本交互提示中文乱码**：`run_all.sh`/`install.sh` 开头自动把 `C`/`POSIX` locale 自愈到 `C.UTF-8`，已设 UTF-8 则不覆盖。独立脚本便于现场在压测前单独核对 ECC 基线 |
+
+### v3.0 新增：install.sh 一键安装脚本
+
+| 选项 | 作用 |
+|---|---|
+| `--check` | 只检查各依赖状态（已装/版本不同/未安装），不安装 |
+| `--edac-only` | 只装 EDAC 工具链（现场快速修复 edac-util 依赖） |
+| `--offline` | 纯内网，跳过网络探测与一切在线尝试（同 `OFFLINE_ONLY=1`） |
+| `-h, --help` | 帮助 |
+
+> 安装日志：`/var/log/stress_test/install_deps.log`。可用 `RPM_DIR` 覆盖 rpms/ 位置。
 
 ### v2.7 新增环境变量（run_all.sh，网络安装限制）
 
