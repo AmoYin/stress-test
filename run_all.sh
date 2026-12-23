@@ -42,6 +42,30 @@ _ensure_utf8_locale() {
 }
 _ensure_utf8_locale
 
+#--- 显示语言自愈 (v3.1): 终端无法显示中文时自动改用英文, 彻底避免乱码 ---
+# 说明: echo/printf 输出的是 UTF-8 字节, 能否显示取决于终端/控制台解码, 改 LANG 无效。
+#       本地 Linux 控制台 (TERM=linux, 默认字体无 CJK 字形) 或 GBK 编码的 SSH 客户端
+#       都会把中文显示成乱码 -> 检测到这类终端时自动改用 ASCII 英文提示。
+# 开关: STRESS_LANG=auto(默认) | zh(强制中文) | en(强制英文)
+_STRESS_ZH=1
+case "${STRESS_LANG:-auto}" in
+    zh|ZH|cn) _STRESS_ZH=1 ;;
+    en|EN)    _STRESS_ZH=0 ;;
+    *)
+        case "${TERM:-}" in
+            linux|dumb|"") _STRESS_ZH=0 ;;
+            *)
+                case "$(locale charmap 2>/dev/null || echo unknown)" in
+                    UTF-8|utf-8) _STRESS_ZH=1 ;;
+                    *) _STRESS_ZH=0 ;;
+                esac
+                ;;
+        esac
+        ;;
+esac
+# m "中文" "English": 按当前显示语言选取提示文本
+m() { if [ "$_STRESS_ZH" = "1" ]; then printf '%s' "$1"; else printf '%s' "$2"; fi; }
+
 #------------------------------- 配置区 ---------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LOG_DIR="${LOG_DIR:-/var/log/stress_test}"     # 可覆盖: 便于非 root 环境自测
@@ -113,7 +137,7 @@ _yum() {
 # 用法: net_install <包名或URL>...   调用处按需接 || true
 net_install() {
     if ! net_available; then
-        log "  [跳过在线] 网络不可用 (或 OFFLINE_ONLY=1), 放弃在线安装: $*"
+        log "$(m "  [跳过在线] 网络不可用 (或 OFFLINE_ONLY=1), 放弃在线安装: $*" "  [skip online] Network unavailable (or OFFLINE_ONLY=1); online install skipped: $*")"
         return 1
     fi
     _dnf install -y "$@" || _yum install -y "$@"
@@ -126,7 +150,8 @@ DURATION_ARGS=()
 ORIG_ARGS=()
 
 usage() {
-    cat <<EOF
+    if [ "$_STRESS_ZH" = "1" ]; then
+        cat <<EOF
 用法: bash run_all.sh [时长(小时)] [-d|--daemon] [-h|--help]
 
   时长  0.1 ~ 48 小时, 支持小数, 可带 h 后缀 (交互输入时默认 24)
@@ -157,6 +182,42 @@ usage() {
             或 pkill -f run_all.sh && pkill -f monitor.sh && pkill -f stress-ng
   报告目录  ${REPORT_DIR}
 EOF
+    else
+        cat <<EOF
+Usage: bash run_all.sh [duration(hours)] [-d|--daemon] [-h|--help]
+
+  duration  0.1 ~ 48 hours, decimals allowed, optional 'h' suffix (prompted default: 24)
+            giving duration on command line = explicit intent; skips y/n confirmation
+  -d, --daemon    Run as background daemon: setsid + nohup, detached from SSH session;
+                  output goes to log, parent returns immediately; closing SSH won't stop it
+  -h, --help      Show this help
+
+Environment variables:
+  MAKE_JOBS=N         Parallel make jobs for stress-ng build (default \$(nproc); 4 on small RAM)
+  FORCE_SOURCE=1      Rebuild stress-ng from source even if >= 0.20 already installed
+  VM_MEM_PCT=90       Memory usage as % of physical RAM (%)
+  OFFLINE_ONLY=1      Known offline: skip all online install attempts and connectivity probe
+  NET_PROBE_SEC=4     Per-host TCP probe timeout (s); failed probe skips online install
+  NET_TIMEOUT_SEC=10  dnf/yum single request timeout (s); avoids long hangs without network
+  NET_RETRIES=1       dnf/yum network retries (system default: 10)
+  STRESS_LANG=auto    auto | zh (force Chinese) | en (force English/ASCII)
+                      auto switches to English on terminals that cannot show Chinese
+                      (local Linux console, GBK SSH client, etc.)
+
+Examples:
+  bash run_all.sh                Prompt for duration interactively, type y to confirm
+  bash run_all.sh 24             Start 24h stress test immediately (foreground, no confirm)
+  bash run_all.sh 24 -d          Run 24h as background daemon, survives SSH disconnect
+  bash run_all.sh 0.5 --daemon   Run 30 minutes in background
+
+Daemon mode commands:
+  progress  tail -f ${LOG_DIR}/run_all_daemon.log
+  PID       cat ${LOG_DIR}/run_all.pid
+  stop      kill \\\$(cat ${LOG_DIR}/run_all.pid)
+            or pkill -f run_all.sh && pkill -f monitor.sh && pkill -f stress-ng
+  reports   ${REPORT_DIR}
+EOF
+    fi
 }
 
 parse_args() {
@@ -185,7 +246,7 @@ maybe_daemonize() {
     local script
     script="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
 
-    log "以后台守护模式启动 (脱离当前终端, 断开 SSH 不影响压测)"
+    log "$(m "以后台守护模式启动 (脱离当前终端, 断开 SSH 不影响压测)" "Starting in daemon mode (detached from this terminal; closing SSH will not stop the test)")"
     : > "$DAEMON_LOG"
     if command -v setsid &>/dev/null; then
         STRESS_DAEMON_CHILD=1 setsid nohup bash "$script" "${ORIG_ARGS[@]}" \
@@ -199,12 +260,12 @@ maybe_daemonize() {
     disown "$pid" 2>/dev/null || true
 
     echo "=========================================================="
-    echo "  压测已在后台启动 (守护进程, 与当前终端已分离)"
-    echo "  PID      : ${pid}   (已写入 ${DAEMON_PID_FILE})"
-    echo "  日志     : ${DAEMON_LOG}"
-    echo "  查看进度 : tail -f ${DAEMON_LOG}"
-    echo "  停止压测 : kill ${pid}"
-    echo "  报告目录 : ${REPORT_DIR}"
+    echo "$(m "  压测已在后台启动 (守护进程, 与当前终端已分离)" "  Stress test started in background (daemon, detached from terminal)")"
+    echo "$(m "  PID      : ${pid}   (已写入 ${DAEMON_PID_FILE})" "  PID      : ${pid}   (written to ${DAEMON_PID_FILE})")"
+    echo "$(m "  日志     : ${DAEMON_LOG}" "  Log      : ${DAEMON_LOG}")"
+    echo "$(m "  查看进度 : tail -f ${DAEMON_LOG}" "  Progress : tail -f ${DAEMON_LOG}")"
+    echo "$(m "  停止压测 : kill ${pid}" "  Stop     : kill ${pid}")"
+    echo "$(m "  报告目录 : ${REPORT_DIR}" "  Reports  : ${REPORT_DIR}")"
     echo "=========================================================="
     exit 0
 }
@@ -234,22 +295,22 @@ prompt_duration() {
     if [ $# -gt 0 ]; then
         hours=$(parse_duration "$1")
         if ! valid_hours "$hours"; then
-            log "[ERROR] 无效的压测时长: $1 (请输入 0.1 ~ 48 小时, 支持小数, 如: 24 / 1.5 / 0.1)"
+            log "$(m "[ERROR] 无效的压测时长: $1 (请输入 0.1 ~ 48 小时, 支持小数, 如: 24 / 1.5 / 0.1)" "[ERROR] Invalid duration: $1 (enter 0.1 ~ 48 hours, decimals allowed, e.g. 24 / 1.5 / 0.1)")"
             exit 1
         fi
         from_cli=1
     else
         while true; do
-            if ! read -r -p "请输入压测时长(小时, 0.1~48) [回车=24]: " input; then
+            if ! read -r -p "$(m "请输入压测时长(小时, 0.1~48) [回车=24]: " "Enter test duration in hours (0.1~48) [Enter=24]: ")" input; then
                 # 非交互环境 (nohup 后台 / SSH 断开 / stdin 关闭) 自动默认 24h
-                log "[提示] 非交互环境, 自动使用默认时长 24 小时"
+                log "$(m "[提示] 非交互环境, 自动使用默认时长 24 小时" "[INFO] Non-interactive environment; using default 24 hours")"
                 hours=24
                 break
             fi
             input=${input:-24}
             hours=$(parse_duration "$input")
             if ! valid_hours "$hours"; then
-                echo "[ERROR] 无效输入 '$input', 请重新输入 (0.1 ~ 48 小时, 支持小数)"
+                echo "$(m "[ERROR] 无效输入 '$input', 请重新输入 (0.1 ~ 48 小时, 支持小数)" "[ERROR] Invalid input '$input'; please retry (0.1 ~ 48 hours, decimals allowed)")"
                 continue
             fi
             break
@@ -259,31 +320,31 @@ prompt_duration() {
     # 单位转化: 小时 -> 秒 (浮点乘法, awk 四舍五入; 供 stress-ng --timeout 使用)
     DURATION_HOURS=$hours
     DURATION_SEC=$(awk -v v="$hours" 'BEGIN{ printf "%.0f", v*3600 }')
-    log "压测时长: ${hours} 小时 (${DURATION_SEC} 秒)"
+    log "$(m "压测时长: ${hours} 小时 (${DURATION_SEC} 秒)" "Duration: ${hours} hours (${DURATION_SEC} s)")"
 
     # 以下两种情况跳过交互确认 —— 否则 nohup/后台/定时任务下 ans 恒为空,
     # 会被"默认 n"判定为取消, 导致脚本什么都没做就退出
     if [ "$from_cli" -eq 1 ]; then
-        log "[提示] 命令行已指定时长, 视为显式意图, 跳过交互确认"
+        log "$(m "[提示] 命令行已指定时长, 视为显式意图, 跳过交互确认" "[INFO] Duration given on command line; skipping interactive confirmation")"
         return 0
     fi
     if [ ! -t 0 ]; then
-        log "[提示] 非交互环境 (无终端), 跳过交互确认"
+        log "$(m "[提示] 非交互环境 (无终端), 跳过交互确认" "[INFO] Non-interactive (no terminal); skipping confirmation")"
         return 0
     fi
 
     # 交互确认: 键入 y 继续, 键入 n 或直接回车(默认)取消
     local ans=""
-    read -r -p "确认开始压测? 键入 y 继续 / 回车或 n 取消 [y/N]: " ans || true
+    read -r -p "$(m "确认开始压测? 键入 y 继续 / 回车或 n 取消 [y/N]: " "Confirm start? type y to continue / Enter or n to cancel [y/N]: ")" ans || true
     case "$ans" in
-        [yY]|[yY][eE][sS]) log "已确认, 开始压测" ;;
-        *)    log "已取消 (默认 n)"; exit 1 ;;
+        [yY]|[yY][eE][sS]) log "$(m "已确认, 开始压测" "Confirmed; starting stress test")" ;;
+        *)    log "$(m "已取消 (默认 n)" "Cancelled (default n)")"; exit 1 ;;
     esac
 }
 
 need_root() {
     if [ "$(id -u)" -ne 0 ]; then
-        log "[ERROR] 请使用 root 运行: sudo bash run_all.sh"
+        log "$(m "[ERROR] 请使用 root 运行: sudo bash run_all.sh" "[ERROR] Run as root: sudo bash run_all.sh")"
         exit 1
     fi
 }
@@ -324,7 +385,7 @@ install_from_offline() {
     done
     [ "${#rpms[@]}" -gt 0 ] || [ "${#dev_pkgs[@]}" -gt 0 ] || return 1
 
-    log "==> 检测到离线 RPM 包 (常规 ${#rpms[@]} + 开发头 ${#dev_pkgs[@]} 个, 已排除 stress-ng), 优先离线安装..."
+    log "$(m "==> 检测到离线 RPM 包 (常规 ${#rpms[@]} + 开发头 ${#dev_pkgs[@]} 个, 已排除 stress-ng), 优先离线安装..." "==> Offline RPMs found (${#rpms[@]} regular + ${#dev_pkgs[@]} dev-header, stress-ng excluded); installing offline first...")"
 
     local failed=0
     local pkg_log="${LOG_DIR}/pkg_offline_install.log"
@@ -340,34 +401,34 @@ install_from_offline() {
         local net_ok=0
         if net_available; then
             net_ok=1
-            log "网络探测通过, 允许在线仓库补依赖 (单请求超时 ${NET_TIMEOUT_SEC}s / 重试 ${NET_RETRIES} 次)"
+            log "$(m "网络探测通过, 允许在线仓库补依赖 (单请求超时 ${NET_TIMEOUT_SEC}s / 重试 ${NET_RETRIES} 次)" "Network probe OK; online repo allowed for missing deps (timeout ${NET_TIMEOUT_SEC}s / retries ${NET_RETRIES})")"
         else
-            log "网络探测失败 (或 OFFLINE_ONLY=1), 跳过在线补依赖, 直接纯本地安装"
+            log "$(m "网络探测失败 (或 OFFLINE_ONLY=1), 跳过在线补依赖, 直接纯本地安装" "Network probe failed (or OFFLINE_ONLY=1); skipping online deps, local install only")"
         fi
         if command -v dnf &>/dev/null; then
             if [ "$net_ok" = "1" ] && _dnf install -y "${all_pkgs[@]}" >"${pkg_log}" 2>&1; then
-                log "依赖离线安装完成 (dnf, 在线补依赖)"
+                log "$(m "依赖离线安装完成 (dnf, 在线补依赖)" "Offline dependency install done (dnf, with online fallback)")"
             elif _dnf install -y --disablerepo='*' "${all_pkgs[@]}" >>"${pkg_log}" 2>&1; then
-                log "依赖离线安装完成 (dnf 纯本地模式)"
+                log "$(m "依赖离线安装完成 (dnf 纯本地模式)" "Offline dependency install done (dnf, local only)")"
             else
-                log "[WARN] dnf 安装未完全成功, 回退 rpm 逐个安装..."
-                log "       完整日志: ${pkg_log}"
+                log "$(m "[WARN] dnf 安装未完全成功, 回退 rpm 逐个安装..." "[WARN] dnf install incomplete; falling back to rpm one-by-one...")"
+                log "$(m "       完整日志: ${pkg_log}" "       Full log: ${pkg_log}")"
                 local err_lines
                 err_lines=$(grep -iE "error|problem|conflict|cannot|failed|no match" "${pkg_log}" 2>/dev/null | head -5 || true)
                 if [ -n "$err_lines" ]; then
-                    log "       dnf 关键报错摘要:"
+                    log "$(m "       dnf 关键报错摘要:" "       Key dnf errors:")"
                     echo "$err_lines" | while IFS= read -r line; do log "         | ${line}"; done
                 fi
                 failed=1
             fi
         elif command -v yum &>/dev/null; then
             if [ "$net_ok" = "1" ] && _yum install -y "${all_pkgs[@]}" >"${pkg_log}" 2>&1; then
-                log "依赖离线安装完成 (yum, 在线补依赖)"
+                log "$(m "依赖离线安装完成 (yum, 在线补依赖)" "Offline dependency install done (yum, with online fallback)")"
             elif _yum install -y --disablerepo='*' "${all_pkgs[@]}" >>"${pkg_log}" 2>&1; then
-                log "依赖离线安装完成 (yum 纯本地模式)"
+                log "$(m "依赖离线安装完成 (yum 纯本地模式)" "Offline dependency install done (yum, local only)")"
             else
-                log "[WARN] yum 安装未完全成功, 回退 rpm 逐个安装..."
-                log "       完整日志: ${pkg_log}"
+                log "$(m "[WARN] yum 安装未完全成功, 回退 rpm 逐个安装..." "[WARN] yum install incomplete; falling back to rpm one-by-one...")"
+                log "$(m "       完整日志: ${pkg_log}" "       Full log: ${pkg_log}")"
                 failed=1
             fi
         else
@@ -393,16 +454,16 @@ install_from_offline() {
                     continue
                 fi
                 if rpm -Uvh --replacepkgs "$f" >>"${pkg_log}" 2>&1; then
-                    log "  已升级: $(basename "$f") (${dcur:-未知} -> ${dtgt})"
+                    log "$(m "  已升级: $(basename "$f") (${dcur:-未知} -> ${dtgt})" "  Upgraded: $(basename "$f") (${dcur:-unknown} -> ${dtgt})")"
                     continue
                 fi
             fi
             if rpm -Uvh "$f" >>"${pkg_log}" 2>&1; then
-                log "  已安装: $(basename "$f")"
+                log "$(m "  已安装: $(basename "$f")" "  Installed: $(basename "$f")")"
             elif rpm -Uvh --nodeps "$f" >>"${pkg_log}" 2>&1; then
-                log "  已安装(跳过 glibc 版本匹配): $(basename "$f")"
+                log "$(m "  已安装(跳过 glibc 版本匹配): $(basename "$f")" "  Installed (glibc version check skipped): $(basename "$f")")"
             else
-                log "[WARN] 安装失败: $(basename "$f")"
+                log "$(m "[WARN] 安装失败: $(basename "$f")" "[WARN] Install failed: $(basename "$f")")"
                 failed=1
             fi
         done
@@ -419,7 +480,7 @@ install_from_offline() {
             for f in "${rpms[@]}"; do
                 pkgname=$(rpm -qp --qf '%{NAME}' "$f" 2>/dev/null || true)
                 if [ -z "$pkgname" ]; then
-                    log "[WARN] 无法读取包名, 跳过: $(basename "$f")"
+                    log "$(m "[WARN] 无法读取包名, 跳过: $(basename "$f")" "[WARN] Cannot read package name; skipping: $(basename "$f")")"
                     continue
                 fi
                 if rpm -q "$pkgname" &>/dev/null; then
@@ -434,13 +495,13 @@ install_from_offline() {
                         continue
                     fi
                     if rpm -Uvh --replacepkgs "$f" >>"${pkg_log}" 2>&1; then
-                        log "  已升级: $(basename "$f") (${cur_ver:-未知} -> ${tgt_ver})"
+                        log "$(m "  已升级: $(basename "$f") (${cur_ver:-未知} -> ${tgt_ver})" "  Upgraded: $(basename "$f") (${cur_ver:-unknown} -> ${tgt_ver})")"
                         progress=1
                     fi
                     continue
                 fi
                 if rpm -Uvh "$f" >>"${pkg_log}" 2>&1; then
-                    log "  已安装: $(basename "$f")"
+                    log "$(m "  已安装: $(basename "$f")" "  Installed: $(basename "$f")")"
                     progress=1
                 fi
             done
@@ -461,11 +522,11 @@ install_from_offline() {
             fi
         done
         if [ "${#pending[@]}" -gt 0 ]; then
-            log "  检测到 ${#pending[@]} 个包存在版本差异, 尝试同事务批量升级..."
+            log "$(m "  检测到 ${#pending[@]} 个包存在版本差异, 尝试同事务批量升级..." "  ${#pending[@]} packages differ in version; trying batch upgrade in one transaction...")"
             if rpm -Uvh --replacepkgs --replacefiles "${pending[@]}" >>"${pkg_log}" 2>&1; then
-                log "  批量升级完成"
+                log "$(m "  批量升级完成" "  Batch upgrade done")"
             else
-                log "[WARN] 批量升级仍有失败, 详见: ${pkg_log}"
+                log "$(m "[WARN] 批量升级仍有失败, 详见: ${pkg_log}" "[WARN] Batch upgrade still failing; see: ${pkg_log}")"
             fi
         fi
 
@@ -480,7 +541,7 @@ install_from_offline() {
             fi
         done
         if [ "${#not_installed[@]}" -gt 0 ]; then
-            log "[WARN] 以下 ${#not_installed[@]} 个包未能离线安装 (依赖缺失或版本冲突):"
+            log "$(m "[WARN] 以下 ${#not_installed[@]} 个包未能离线安装 (依赖缺失或版本冲突):" "[WARN] ${#not_installed[@]} packages could not be installed offline (missing deps or conflicts):")"
             for f in "${not_installed[@]}"; do
                 log "       - ${f}"
             done
@@ -508,12 +569,12 @@ install_stress_ng_source() {
     esac
     [ "$jobs" -ge 1 ] 2>/dev/null || jobs=1
 
-    log "==> 源码编译安装 stress-ng 0.20.01 (优先路径, 会覆盖旧版本)..."
-    log "    编译器  : $(gcc --version 2>/dev/null | head -1)"
-    log "    构建工具: $(make --version 2>/dev/null | head -1)"
-    log "    并行编译: make -j${jobs}  (CPU 逻辑核心 $(nproc))"
-    log "    构建日志: ${build_log}"
-    log "    可选依赖: libaio/judy/sctp 等缺失仅禁用对应 stressor, 不影响 CPU/内存压测"
+    log "$(m "==> 源码编译安装 stress-ng 0.20.01 (优先路径, 会覆盖旧版本)..." "==> Building stress-ng 0.20.01 from source (preferred path, overwrites older version)...")"
+    log "$(m "    编译器  : $(gcc --version 2>/dev/null | head -1)" "    Compiler : $(gcc --version 2>/dev/null | head -1)")"
+    log "$(m "    构建工具: $(make --version 2>/dev/null | head -1)" "    Make     : $(make --version 2>/dev/null | head -1)")"
+    log "$(m "    并行编译: make -j${jobs}  (CPU 逻辑核心 $(nproc))" "    Parallel : make -j${jobs}  (logical CPUs: $(nproc))")"
+    log "$(m "    构建日志: ${build_log}" "    Build log: ${build_log}")"
+    log "$(m "    可选依赖: libaio/judy/sctp 等缺失仅禁用对应 stressor, 不影响 CPU/内存压测" "    Optional deps: missing libaio/judy/sctp only disables those stressors; CPU/memory tests unaffected")"
 
     tar -xzf "$tgz" -C "$build_dir" || { rm -rf "$build_dir"; return 1; }
 
@@ -538,19 +599,19 @@ install_stress_ng_source() {
     fi
 
     if [ -z "$src_dir" ] || [ ! -f "${src_dir}/Makefile" ]; then
-        log "[WARN] 源码包解压后未找到 Makefile, 顶层内容如下:"
+        log "$(m "[WARN] 源码包解压后未找到 Makefile, 顶层内容如下:" "[WARN] No Makefile found after extracting source archive; top-level content:")"
         find "$build_dir" -mindepth 1 -maxdepth 1 2>/dev/null | sed 's/^/        | /' | head -20
-        log "        请确认该文件是 stress-ng 源码包: ${tgz}"
+        log "$(m "        请确认该文件是 stress-ng 源码包: ${tgz}" "        Please verify this is a stress-ng source archive: ${tgz}")"
         rm -rf "$build_dir"
         return 1
     fi
-    log "    源码目录: ${src_dir}"
-    log "    构建步骤: cd ${src_dir} && make -j${jobs}"
+    log "$(m "    源码目录: ${src_dir}" "    Source dir: ${src_dir}")"
+    log "$(m "    构建步骤: cd ${src_dir} && make -j${jobs}" "    Build cmd : cd ${src_dir} && make -j${jobs}")"
 
     # 1) 多核编译 (日志落盘; if 条件内避免 set -e 直接中止)
     local rc=0
     if ! {
-        echo "### $(date '+%F %T') make -j${jobs}  (nproc=$(nproc), 源码: ${src_dir})"
+        echo "$(m "### $(date '+%F %T') make -j${jobs}  (nproc=$(nproc), 源码: ${src_dir})" "### $(date '+%F %T') make -j${jobs}  (nproc=$(nproc), source: ${src_dir})")"
         ( cd "$src_dir" && make -j"${jobs}" )     # 子 shell: 避免 cd 污染脚本工作目录
     } >"$build_log" 2>&1; then
         rc=1
@@ -558,9 +619,9 @@ install_stress_ng_source() {
 
     # 2) 多核失败 -> 单核重试 (排除 Makefile 并发 race / 并行编译内存不足)
     if [ "$rc" -ne 0 ] && [ "$jobs" -gt 1 ]; then
-        log "[WARN] make -j${jobs} 失败, 改用单核 make -j1 重试 ..."
+        log "$(m "[WARN] make -j${jobs} 失败, 改用单核 make -j1 重试 ..." "[WARN] make -j${jobs} failed; retrying single-threaded make -j1 ...")"
         if ! {
-            echo "### $(date '+%F %T') 单核重试: make clean && make -j1"
+            echo "$(m "### $(date '+%F %T') 单核重试: make clean && make -j1" "### $(date '+%F %T') single-thread retry: make clean && make -j1")"
             ( cd "$src_dir" && make clean && make -j1 )
         } >>"$build_log" 2>&1; then
             rc=1
@@ -570,16 +631,16 @@ install_stress_ng_source() {
     fi
 
     if [ "$rc" -ne 0 ] || [ ! -x "${src_dir}/stress-ng" ]; then
-        log "[WARN] stress-ng 编译失败, 构建日志尾部:"
+        log "$(m "[WARN] stress-ng 编译失败, 构建日志尾部:" "[WARN] stress-ng build failed; tail of build log:")"
         tail -n 25 "$build_log" 2>/dev/null | sed 's/^/        | /'
-        log "        完整日志: ${build_log}"
-        log "        源码目录保留供排查: ${src_dir}"
+        log "$(m "        完整日志: ${build_log}" "        Full log: ${build_log}")"
+        log "$(m "        源码目录保留供排查: ${src_dir}" "        Source dir kept for inspection: ${src_dir}")"
         return 1
     fi
 
     # 直接安装编译产物 (单文件二进制), 不依赖 Makefile 的 install 目标细节
     if ! install -m 755 "${src_dir}/stress-ng" /usr/bin/stress-ng 2>/dev/null; then
-        log "[WARN] stress-ng 安装失败 (install 到 /usr/bin)"
+        log "$(m "[WARN] stress-ng 安装失败 (install 到 /usr/bin)" "[WARN] stress-ng install failed (install to /usr/bin)")"
         return 1
     fi
     rm -rf "$build_dir"
@@ -587,10 +648,10 @@ install_stress_ng_source() {
     local new_ver
     new_ver=$(stress-ng --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
     if [ -z "$new_ver" ]; then
-        log "[WARN] stress-ng 安装后无法读取版本号, 视为失败"
+        log "$(m "[WARN] stress-ng 安装后无法读取版本号, 视为失败" "[WARN] Cannot read stress-ng version after install; treat as failure")"
         return 1
     fi
-    log "==> stress-ng 源码编译安装完成: $(stress-ng --version 2>/dev/null | head -1)"
+    log "$(m "==> stress-ng 源码编译安装完成: $(stress-ng --version 2>/dev/null | head -1)" "==> stress-ng built and installed from source: $(stress-ng --version 2>/dev/null | head -1)")"
     return 0
 }
 
@@ -598,7 +659,7 @@ install_stress_ng_source() {
 ensure_toolchain() {
     command -v gcc &>/dev/null && command -v make &>/dev/null && return 0
 
-    log "[提示] 编译工具链不完整 (gcc/make), 尝试补齐以启用源码编译 ..."
+    log "$(m "[提示] 编译工具链不完整 (gcc/make), 尝试补齐以启用源码编译 ..." "[INFO] Toolchain incomplete (gcc/make); trying to complete it to enable source build ...")"
     if [ -d "${SCRIPT_DIR}/rpms" ]; then
         # 离线: gcc 依赖链 (libgcc/libgomp 须与 gcc 同版本, 用 -Uvh 升级)
         local f
@@ -625,11 +686,11 @@ ensure_stress_ng() {
     if command -v stress-ng &>/dev/null; then
         local cur_ver
         cur_ver=$(stress-ng --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
-        log "stress-ng 已安装: $(stress-ng --version 2>/dev/null | head -1)"
+        log "$(m "stress-ng 已安装: $(stress-ng --version 2>/dev/null | head -1)" "stress-ng installed: $(stress-ng --version 2>/dev/null | head -1)")"
         if [ -n "$cur_ver" ] && version_ge "$cur_ver" "0.20.00" && [ "${FORCE_SOURCE:-0}" != "1" ]; then
             return 0
         fi
-        log "[提示] 当前版本 (${cur_ver:-未知}) 低于 0.20 或指定了 FORCE_SOURCE, 改用源码编译 0.20.01 ..."
+        log "$(m "[提示] 当前版本 (${cur_ver:-未知}) 低于 0.20 或指定了 FORCE_SOURCE, 改用源码编译 0.20.01 ..." "[INFO] Current version (${cur_ver:-unknown}) below 0.20, or FORCE_SOURCE set; building 0.20.01 from source ...")"
     fi
 
     # 2. 默认且优先: 源码编译安装 0.20.01 (需要 gcc + make)
@@ -641,13 +702,13 @@ ensure_stress_ng() {
             if install_stress_ng_source "$SRC_TGZ"; then
                 return 0
             fi
-            log "[WARN] 源码编译 0.20.01 失败, 回退离线 RPM 0.15.00 ..."
+            log "$(m "[WARN] 源码编译 0.20.01 失败, 回退离线 RPM 0.15.00 ..." "[WARN] Source build 0.20.01 failed; falling back to offline RPM 0.15.00 ...")"
         else
-            log "[WARN] gcc/make 仍不可用, 无法源码编译 0.20.01, 回退离线 RPM 0.15.00"
-            log "       手工编译: tar -xzf src/stress-ng-0.20.01.tar.gz && cd stress-ng-0.20.01 && make -j\$(nproc) && install -m 755 stress-ng /usr/bin/"
+            log "$(m "[WARN] gcc/make 仍不可用, 无法源码编译 0.20.01, 回退离线 RPM 0.15.00" "[WARN] gcc/make still unavailable; cannot build 0.20.01 from source; falling back to offline RPM 0.15.00")"
+            log "$(m "       手工编译: tar -xzf src/stress-ng-0.20.01.tar.gz && cd stress-ng-0.20.01 && make -j\$(nproc) && install -m 755 stress-ng /usr/bin/" "       Manual build: tar -xzf src/stress-ng-0.20.01.tar.gz && cd stress-ng-0.20.01 && make -j\\$(nproc) && install -m 755 stress-ng /usr/bin/")"
         fi
     else
-        log "[提示] 未找到源码包 ${SRC_TGZ}, 无法源码编译, 走离线 RPM / 在线源"
+        log "$(m "[提示] 未找到源码包 ${SRC_TGZ}, 无法源码编译, 走离线 RPM / 在线源" "[INFO] Source archive ${SRC_TGZ} not found; cannot build from source; using offline RPM / online repo")"
     fi
 
     # 3. 回退: 离线 RPM 0.15.00 (老版, 功能完整但部分新参数缺失)
@@ -656,48 +717,48 @@ ensure_stress_ng() {
         if { net_available && _dnf install -y "$RPM_015"; } &>/dev/null \
            || { net_available && _yum install -y "$RPM_015"; } &>/dev/null \
            || rpm -Uvh --replacepkgs "$RPM_015" &>/dev/null; then
-            log "已安装 stress-ng 0.15.00 (离线 RPM 回退)"
+            log "$(m "已安装 stress-ng 0.15.00 (离线 RPM 回退)" "Installed stress-ng 0.15.00 (offline RPM fallback)")"
             return 0
         fi
     fi
 
     # 4. 回退引擎: GNU stress (stress_test.sh 会自动选择)
     if command -v stress &>/dev/null; then
-        log "stress-ng 不可用, 使用已就绪的 GNU stress ($(stress --version 2>/dev/null | head -1)) 作为回退引擎"
+        log "$(m "stress-ng 不可用, 使用已就绪的 GNU stress ($(stress --version 2>/dev/null | head -1)) 作为回退引擎" "stress-ng unavailable; using ready GNU stress ($(stress --version 2>/dev/null | head -1)) as fallback engine")"
         return 0
     fi
 
     # 5. 在线兜底 (RHEL 8 默认仓库无 stress-ng, 需 EPEL)
     if ! net_available; then
-        log "[ERROR] stress-ng / stress 安装失败 (网络不可用, 在线兜底不可达)!"
-        log "        离线处置: 确认 rpms/ 下有 gcc 工具链后用源码编译 0.20.01:"
+        log "$(m "[ERROR] stress-ng / stress 安装失败 (网络不可用, 在线兜底不可达)!" "[ERROR] stress-ng / stress install failed (network unavailable, online fallback unreachable)!")"
+        log "$(m "        离线处置: 确认 rpms/ 下有 gcc 工具链后用源码编译 0.20.01:" "        Offline fix: ensure gcc toolchain in rpms/, then build 0.20.01 from source:")"
         log "          tar -xzf src/stress-ng-0.20.01.tar.gz && cd stress-ng-0.20.01 && make -j\$(nproc) && make install"
         exit 1
     fi
-    log "安装 stress-ng ..."
+    log "$(m "安装 stress-ng ..." "Installing stress-ng ...")"
     if _dnf install -y stress-ng &>/dev/null; then
         return 0
     fi
-    log "[提示] RHEL 8 官方仓库 (BaseOS/AppStream) 不含 stress-ng, 尝试安装 EPEL 仓库..."
+    log "$(m "[提示] RHEL 8 官方仓库 (BaseOS/AppStream) 不含 stress-ng, 尝试安装 EPEL 仓库..." "[INFO] RHEL 8 base repos (BaseOS/AppStream) do not provide stress-ng; trying EPEL repo...")"
     if _dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-8.noarch.rpm &>/dev/null \
        || _dnf install -y https://mirrors.aliyun.com/epel/epel-release-latest-8.noarch.rpm &>/dev/null; then
-        log "EPEL 仓库安装成功, 重试安装 stress-ng ..."
+        log "$(m "EPEL 仓库安装成功, 重试安装 stress-ng ..." "EPEL repo installed; retrying stress-ng install ...")"
         if _dnf install -y stress-ng; then
             return 0
         fi
     fi
 
-    log "[ERROR] stress-ng / stress 安装失败!"
-    log "        优先: 源码编译 0.20.01 (需 gcc/make):"
+    log "$(m "[ERROR] stress-ng / stress 安装失败!" "[ERROR] stress-ng / stress installation failed!")"
+    log "$(m "        优先: 源码编译 0.20.01 (需 gcc/make):" "        Preferred: build 0.20.01 from source (needs gcc/make):")"
     log "          tar -xzf src/stress-ng-0.20.01.tar.gz && cd stress-ng-0.20.01 && make -j\$(nproc) && make install"
-    log "        备选: 有外网装 EPEL 后:"
+    log "$(m "        备选: 有外网装 EPEL 后:" "        Alternative (with internet): after installing EPEL:")"
     log "          dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-8.noarch.rpm"
     log "          dnf install -y stress-ng"
     exit 1
 }
 
 install_deps() {
-    log "==> 检查/安装依赖 (gcc, make, stress-ng, sysstat, lm_sensors, ipmitool, dmidecode)..."
+    log "$(m "==> 检查/安装依赖 (gcc, make, stress-ng, sysstat, lm_sensors, ipmitool, dmidecode)..." "==> Checking/installing dependencies (gcc, make, stress-ng, sysstat, lm_sensors, ipmitool, dmidecode)...")"
 
     # 离线优先: 同目录存在 rpms/ 离线包且依赖未满足时, 先离线安装
     # 注意: gcc/make 是源码编译 stress-ng 0.20.01 的前置条件, 必须纳入检查
@@ -718,45 +779,45 @@ install_deps() {
     # 在线兜底: 离线装完仍缺失的, 走在线源 (编译工具链 gcc/make + 其余依赖)
     # net_install 内部先做连通性探测, 离线时立即放弃, 不会卡在元数据刷新上
     if ! command -v gcc &>/dev/null; then
-        log "安装 gcc (编译工具链)..."
+        log "$(m "安装 gcc (编译工具链)..." "Installing gcc (toolchain)...")"
         net_install gcc || true
     fi
     if ! command -v make &>/dev/null; then
-        log "安装 make ..."
+        log "$(m "安装 make ..." "Installing make ...")"
         net_install make || true
     fi
     ensure_stress_ng
     if ! command -v mpstat &>/dev/null; then
-        log "安装 sysstat ..."
+        log "$(m "安装 sysstat ..." "Installing sysstat ...")"
         net_install sysstat || true
     fi
     # 温度/功耗/序列号工具可选, 安装失败不阻断
-    command -v sensors &>/dev/null || { log "安装 lm_sensors ..."; net_install lm_sensors || true; }
-    command -v ipmitool &>/dev/null || { log "安装 ipmitool ..."; net_install ipmitool || true; }
-    command -v dmidecode &>/dev/null || { log "安装 dmidecode ..."; net_install dmidecode || true; }
+    command -v sensors &>/dev/null || { log "$(m "安装 lm_sensors ..." "Installing lm_sensors ...")"; net_install lm_sensors || true; }
+    command -v ipmitool &>/dev/null || { log "$(m "安装 ipmitool ..." "Installing ipmitool ...")"; net_install ipmitool || true; }
+    command -v dmidecode &>/dev/null || { log "$(m "安装 dmidecode ..." "Installing dmidecode ...")"; net_install dmidecode || true; }
 
     if command -v stress-ng &>/dev/null; then
-        log "压测引擎: $(stress-ng --version 2>/dev/null | head -1)"
+        log "$(m "压测引擎: $(stress-ng --version 2>/dev/null | head -1)" "Stress engine: $(stress-ng --version 2>/dev/null | head -1)")"
     elif command -v stress &>/dev/null; then
-        log "压测引擎: $(stress --version 2>/dev/null | head -1)"
+        log "$(m "压测引擎: $(stress --version 2>/dev/null | head -1)" "Stress engine: $(stress --version 2>/dev/null | head -1)")"
     else
-        log "[WARN] 未检测到压测引擎 (stress-ng / stress), 压测将失败!"
+        log "$(m "[WARN] 未检测到压测引擎 (stress-ng / stress), 压测将失败!" "[WARN] No stress engine (stress-ng / stress) detected; stress test will fail!")"
     fi
-    log "依赖检查完成"
+    log "$(m "依赖检查完成" "Dependency check complete")"
 }
 
 check_env() {
-    log "==> 环境检查..."
+    log "$(m "==> 环境检查..." "==> Environment check...")"
 
     # 系统时钟合理性检查: CMOS 电池失效/未对时的机器常见年份回退到 2018 或更早,
     # 会导致 tar 解包报"时间戳在未来"、make 编译 clock skew、压测日志与报告时间全错
     local sys_year
     sys_year=$(date +%Y 2>/dev/null || echo 0)
     if [ "$sys_year" -lt 2020 ] 2>/dev/null; then
-        log "[WARN] 系统时间异常: $(date '+%Y-%m-%d %H:%M:%S') (年份 ${sys_year})"
-        log "       影响: tar 解包报时间戳在未来 / make 编译 clock skew / 压测日志与报告时间错误"
-        log "       建议先对时后再跑: date -s 'YYYY-MM-DD HH:MM:SS'"
-        log "              或: chronyc -a makestep   /   ntpdate -u <NTP 服务器>"
+        log "$(m "[WARN] 系统时间异常: $(date '+%Y-%m-%d %H:%M:%S') (年份 ${sys_year})" "[WARN] System clock abnormal: $(date '+%Y-%m-%d %H:%M:%S') (year ${sys_year})")"
+        log "$(m "       影响: tar 解包报时间戳在未来 / make 编译 clock skew / 压测日志与报告时间错误" "       Effects: tar 'timestamp in future' / make clock skew / wrong test log and report times")"
+        log "$(m "       建议先对时后再跑: date -s 'YYYY-MM-DD HH:MM:SS'" "       Fix clock first, then rerun: date -s 'YYYY-MM-DD HH:MM:SS'")"
+        log "$(m "              或: chronyc -a makestep   /   ntpdate -u <NTP 服务器>" "              or: chronyc -a makestep   /   ntpdate -u <NTP server>")"
     fi
 
     local cores=$(nproc)
@@ -764,42 +825,42 @@ check_env() {
     local mem_gb=$((mem_kb / 1024 / 1024))
     local cpu_model=$(grep -m1 "model name" /proc/cpuinfo | cut -d: -f2 | sed 's/^[ \t]*//')
 
-    log "CPU 型号: ${cpu_model}"
-    log "CPU 逻辑核心: ${cores}"
-    log "物理内存: ${mem_gb} GB"
+    log "$(m "CPU 型号: ${cpu_model}" "CPU model: ${cpu_model}")"
+    log "$(m "CPU 逻辑核心: ${cores}" "Logical CPUs: ${cores}")"
+    log "$(m "物理内存: ${mem_gb} GB" "Physical memory: ${mem_gb} GB")"
     # 与 stress_test.sh v2.2 的配额策略保持一致: MemTotal 的 90%, 且至少保留 8GB
-    log "压测将按系统实际资源动态满载: CPU ${cores} 核 / 内存约 $(( mem_gb * 9 / 10 )) GB (占 MemTotal 90%, 保留 >= 8GB)"
+    log "$(m "压测将按系统实际资源动态满载: CPU ${cores} 核 / 内存约 $(( mem_gb * 9 / 10 )) GB (占 MemTotal 90%, 保留 >= 8GB)" "Load will use actual resources: CPU cores ${cores} / memory about $(( mem_gb * 9 / 10 )) GB (90% of MemTotal, keep >= 8GB)")"
 
     # 兜底: 内存过小 (< 8GB) 时提醒, 避免 OOM 影响生产
     if [ "$mem_gb" -lt 8 ]; then
-        log "[WARN] 检测到内存仅 ${mem_gb} GB, 满载压测风险较高!"
+        log "$(m "[WARN] 检测到内存仅 ${mem_gb} GB, 满载压测风险较高!" "[WARN] Only ${mem_gb} GB RAM detected; full-load stress is risky!")"
         # 非交互/守护模式下不读取 stdin, 否则 read 会立即失败或永久阻塞
         if [ -t 0 ] && [ "${STRESS_DAEMON_CHILD:-0}" != "1" ] && [ "$DAEMON_MODE" -eq 0 ]; then
             local ans=""
-            read -r -p "是否继续? (y/N): " ans || true
+            read -r -p "$(m "是否继续? (y/N): " "Continue? (y/N): ")" ans || true
             if [[ ! "$ans" =~ ^[Yy]$ ]]; then
-                log "已取消"
+                log "$(m "已取消" "Cancelled")"
                 exit 1
             fi
         else
-            log "[提示] 非交互/守护模式, 自动继续 (如需中止请 kill 进程)"
+            log "$(m "[提示] 非交互/守护模式, 自动继续 (如需中止请 kill 进程)" "[INFO] Non-interactive/daemon mode; continuing automatically (kill the process to abort)")"
         fi
     fi
 
     # 磁盘空间检查 (报告/日志落盘)
     local avail_gb=$(df -BG "${SCRIPT_DIR}" | awk 'NR==2 {print $4}' | tr -d 'G')
-    log "工作目录剩余空间: ${avail_gb} GB"
+    log "$(m "工作目录剩余空间: ${avail_gb} GB" "Free space in work dir: ${avail_gb} GB")"
     if [ "${avail_gb%G}" -lt 5 ]; then
-        log "[ERROR] 剩余空间不足 5GB!"
+        log "$(m "[ERROR] 剩余空间不足 5GB!" "[ERROR] Less than 5GB free space!")"
         exit 1
     fi
 
     # 电源/散热提醒
-    log "[提示] 请确认机房散热与供电充足 (双路 7763 满载功耗约 600~900W)"
+    log "$(m "[提示] 请确认机房散热与供电充足 (双路 7763 满载功耗约 600~900W)" "[INFO] Ensure adequate cooling and power (dual 7763 full load draws ~600~900W)")"
 }
 
 run_stress_and_monitor() {
-    log "==> 启动压测 (${DURATION_HOURS} 小时 / ${DURATION_SEC}s) 与监控..."
+    log "$(m "==> 启动压测 (${DURATION_HOURS} 小时 / ${DURATION_SEC}s) 与监控..." "==> Starting stress test (${DURATION_HOURS} h / ${DURATION_SEC}s) and monitor...")"
 
     # 清理可能残留的旧监控进程 (上次运行失败时可能遗留)
     pkill -f "monitor.sh" 2>/dev/null || true
@@ -808,7 +869,7 @@ run_stress_and_monitor() {
     # 先启动监控 (后台), 传入采样间隔与计划时长(小时, 写入 CSV 元数据)
     bash "${SCRIPT_DIR}/monitor.sh" 10 "${DURATION_HOURS}" > "${LOG_DIR}/monitor_console.log" 2>&1 &
     MONITOR_PID=$!
-    log "监控已启动, PID: ${MONITOR_PID}, 日志: ${LOG_DIR}/monitor_console.log"
+    log "$(m "监控已启动, PID: ${MONITOR_PID}, 日志: ${LOG_DIR}/monitor_console.log" "Monitor started, PID: ${MONITOR_PID}, log: ${LOG_DIR}/monitor_console.log")"
     sleep 2
 
     # 再启动压测 (前台阻塞, --timeout 自动结束)
@@ -816,21 +877,21 @@ run_stress_and_monitor() {
     bash "${SCRIPT_DIR}/stress_test.sh" "${DURATION_HOURS}"
 
     STRESS_RC=$?
-    log "压测进程结束, 退出码: ${STRESS_RC}"
+    log "$(m "压测进程结束, 退出码: ${STRESS_RC}" "Stress process ended, exit code: ${STRESS_RC}")"
 
     # 压测异常退出时提示检查, 但继续收集已有数据
     if [ "$STRESS_RC" -ne 0 ]; then
-        log "[WARN] 压测进程退出码非 0, 请检查上方日志!"
-        log "       常见原因: stress-ng 参数不兼容 / 内存不足 / 被外部 kill"
-        log "       若为参数问题, 请确认已使用最新版 stress_test.sh (含参数兼容探测)"
+        log "$(m "[WARN] 压测进程退出码非 0, 请检查上方日志!" "[WARN] Stress exit code non-zero; check log above!")"
+        log "$(m "       常见原因: stress-ng 参数不兼容 / 内存不足 / 被外部 kill" "       Common causes: incompatible stress-ng args / insufficient memory / killed externally")"
+        log "$(m "       若为参数问题, 请确认已使用最新版 stress_test.sh (含参数兼容探测)" "       If an argument issue, ensure latest stress_test.sh is used (includes arg compatibility probe)")"
     fi
 
     # 压测完成后, 监控继续采集 30 秒再停止 (保留压测结束后的收尾状态)
-    log "压测已结束, 监控继续采集 30 秒后停止..."
+    log "$(m "压测已结束, 监控继续采集 30 秒后停止..." "Stress finished; monitor continues for 30s then stops...")"
     sleep 30
 
     # 停止监控
-    log "停止监控 (PID: ${MONITOR_PID})..."
+    log "$(m "停止监控 (PID: ${MONITOR_PID})..." "Stopping monitor (PID: ${MONITOR_PID})...")"
     kill -TERM "${MONITOR_PID}" 2>/dev/null || true
     sleep 2
     # 兜底清理
@@ -839,29 +900,29 @@ run_stress_and_monitor() {
     # 找最新 CSV
     LATEST_CSV=$(ls -t "${LOG_DIR}"/monitor_*.csv 2>/dev/null | head -1)
     if [ -z "$LATEST_CSV" ]; then
-        log "[ERROR] 未找到监控 CSV!"
+        log "$(m "[ERROR] 未找到监控 CSV!" "[ERROR] Monitor CSV not found!")"
         exit 1
     fi
-    log "监控数据: ${LATEST_CSV}"
+    log "$(m "监控数据: ${LATEST_CSV}" "Monitor data: ${LATEST_CSV}")"
 
     # 生成报告 (传入计划压测时长与压测退出码, 用于"系统未崩溃"验收判定)
     local ts=$(date +%Y%m%d_%H%M%S)
     local html="${REPORT_DIR}/stress_report_${ts}.html"
-    log "生成报告: ${html}"
+    log "$(m "生成报告: ${html}" "Generating report: ${html}")"
     python3 "${SCRIPT_DIR}/generate_report.py" "${LATEST_CSV}" "${html}" \
         --duration "${DURATION_SEC}" --rc "${STRESS_RC}"
 
     # 收集 stress-ng 汇总
     local stress_log=$(ls -t "${LOG_DIR}"/stress_*.log 2>/dev/null | grep -v monitor | head -1)
     if [ -n "$stress_log" ]; then
-        log "stress-ng 详细日志: ${stress_log}"
+        log "$(m "stress-ng 详细日志: ${stress_log}" "stress-ng detail log: ${stress_log}")"
     fi
 
     log "=================================================="
-    log "  全部完成!"
-    log "  HTML 报告: ${html}"
-    log "  监控 CSV:  ${LATEST_CSV}"
-    log "  stress-ng 日志: ${stress_log:-N/A}"
+    log "$(m "  全部完成!" "  All done!")"
+    log "$(m "  HTML 报告: ${html}" "  HTML report : ${html}")"
+    log "$(m "  监控 CSV:  ${LATEST_CSV}" "  Monitor CSV : ${LATEST_CSV}")"
+    log "$(m "  stress-ng 日志: ${stress_log:-N/A}" "  stress-ng log: ${stress_log:-N/A}")"
     log "=================================================="
 }
 
@@ -875,7 +936,7 @@ main() {
     # ===== 以下为守护态(或前台)实际执行 =====
     trap 'rm -f "$DAEMON_PID_FILE" 2>/dev/null || true' EXIT INT TERM
     echo $$ > "$DAEMON_PID_FILE" 2>/dev/null || true
-    log "==> 系统满负载压测 (stress-ng + 监控 + 报告), PID: $$"
+    log "$(m "==> 系统满负载压测 (stress-ng + 监控 + 报告), PID: $$" "==> Full-load stress test (stress-ng + monitor + report), PID: $$")"
 
     if [ "${#DURATION_ARGS[@]}" -gt 0 ]; then
         prompt_duration "${DURATION_ARGS[@]}"

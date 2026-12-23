@@ -14,7 +14,7 @@ stress_test_full/
 ├── stress_test.sh          # 压测核心（stress-ng 优先，自动回退 GNU stress）
 ├── monitor.sh              # 监控（每 10s 采集 CPU/内存/温度/功耗/ECC 计数 → CSV）
 ├── generate_report.py      # 报告生成（纯标准库，输出 HTML 图表报告）
-├── rpms/                   # 29 个离线 RPM（编译工具链 + 全部依赖 + edac-util，内网可用；stress-ng 仅作兜底）
+├── rpms/                   # 30 个离线 RPM（编译工具链 + 全部依赖 + edac-util，内网可用；stress-ng 仅作兜底）
 ├── src/
 │   └── stress-ng-0.20.01.tar.gz   # 源码包（默认版本，安装时自动编译）
 └── SHA256SUMS.txt          # 全部文件 SHA-256 校验清单
@@ -68,23 +68,32 @@ sudo bash install.sh --offline        # 纯内网, 跳过一切在线尝试
 > 缺 `libedac` 会报 `libedac.so.1()(64bit) is needed by`（v2.8 曾漏带，v2.9 补齐）。
 > `install.sh --edac-only` 严格按此顺序强装并自动跑 `edac-util -s` 验证。
 
-### 中文提示乱码修复（v3.0）
+### 中文提示乱码：自动英文降级（v3.1）
 
-旧版在终端 locale 为 `C`/`POSIX` 时，`read -p` / `echo` 的中文提示会显示成乱码
-（bash 把 UTF-8 中文字节按单字节解释）。v3.0 起 `run_all.sh` 与 `install.sh`
-开头自动做 locale 自愈：当前非 UTF-8 时切到 `C.UTF-8`（glibc 2.28+ 内置，RHEL8 自带），
-已设 UTF-8 则尊重用户设置不覆盖。若个别极老系统无 `C.UTF-8`，也可手动：
+**v3.0 的做法（只改 locale）实测无效**：`echo` 输出的是脚本里的 UTF-8 字节，
+能否正常显示取决于**终端/控制台如何解码**，改服务器端 `LANG` 改变不了它。
+现场本地 Linux 控制台（`TERM=linux`，默认字体无 CJK 字形）或 GBK 编码的 SSH 客户端
+照样把中文显示成乱码。
+
+v3.1 起改为「**终端不能显示中文 → 自动切换英文（纯 ASCII）**」：
+
+- `run_all.sh`、`install.sh`、`stress_test.sh` 开头检测：`TERM=linux/dumb` 或当前
+  `locale charmap` 非 UTF-8 → `_STRESS_ZH=0`，所有提示走英文文案；否则中文。
+- 可用 `STRESS_LANG=auto|zh|en` 强制指定语言（`auto` 为默认）。
+- 仍保留 v3.0 的 locale 自愈（只对依赖 locale 的外部命令如 ipmitool/dnf 有作用）。
 
 ```bash
-export LANG=C.UTF-8 LC_ALL=C.UTF-8
-# 或确认终端模拟器 (Xshell/SecureCRT/iTerm2) 编码设为 UTF-8
+STRESS_LANG=en bash run_all.sh 24    # 强制英文（任何终端绝无乱码）
+STRESS_LANG=zh bash run_all.sh       # 强制中文（终端须为 UTF-8 且含中文字体）
+# 本地 console 直接运行：自动判定 -> 英文
 ```
 
-> 该修复只影响脚本向终端打印的提示，不改监控 CSV 与 HTML 报告（二者本就是 UTF-8）。
+> 只影响脚本向终端/日志输出的提示文案，不改监控 CSV、HTML 报告（二者本就是 UTF-8）。
+> `monitor.sh` 的日志写入独立文件，不直接显示在终端，未做双语改造。
 
 ---
 
-## 三、依赖包清单（rpms/ 内 29 个）
+## 三、依赖包清单（rpms/ 内 30 个）
 
 ### 编译工具链（源码编译 stress-ng 0.20.01 必需，14 个）
 
@@ -107,7 +116,8 @@ export LANG=C.UTF-8 LC_ALL=C.UTF-8
 |---|---|---|
 | `stress-ng-0.15.00` | 压测引擎（离线 RPM 兜底；默认用源码编译 0.20.01） | 二选一 |
 | `stress-1.0.4` | 压测引擎（最终回退） | 二选一 |
-| `judy-fk` | stress-ng 依赖 `libJudy.so.1`（**关键**） | 必需 |
+| `Judy` | 提供 `libJudy.so.1`（Rocky 8 AppStream，`Judy-1.0.5-18.module+el8.4.0+427+adf35707`）。`stress-ng` 与 `judy-fk` 都 requires 它（**关键**，v3.1 补齐） | 必需 |
+| `judy-fk` | 提供 `libjudyfk.so.1`（其自身 requires `libJudy.so.1`；**不提供** `libJudy.so.1`） | 必需 |
 | `libaio` | stress-ng 依赖 | 必需 |
 | `libatomic` | stress-ng 依赖 | 必需 |
 | `lksctp-tools` | stress-ng 依赖 | 必需 |
@@ -358,11 +368,23 @@ rpm -Uvh gcc-8.5.0-28.el8_10.x86_64.rpm
 gcc --version
 ```
 
-### 9.3 judy-fk / stress-ng-0.15.00 依赖 libJudy.so.1 未满足
+### 9.3 `stress-ng: error while loading shared libraries: libJudy.so.1`
 
-`dnf` 报 `nothing provides libJudy.so.1()(64bit)`，导致 0.15.00 RPM 装不上。
-**不影响**：只要 `gcc` + `make` 就位，脚本会走**源码编译 0.20.01**（默认路径），
-`libJudy` 属可选增强，缺失只禁用对应 stressor，CPU/内存满载压测不受影响。
+**现象**：运行 `stress-ng` 报 `cannot open shared object file`；或 `dnf` 报
+`nothing provides libJudy.so.1()(64bit)`。
+
+**根因**：`libJudy.so.1` 由 **`Judy`** 包（Rocky/RHEL 8 AppStream）提供；
+离线包里的 `judy-fk` 只提供 `libjudyfk.so.1`，且它自己与 `stress-ng` 都 requires
+`libJudy.so.1`。**v3.0 及以前离线包漏带 `Judy`**，用 `--nodeps` 装上的 stress-ng
+运行时会直接起不来。v3.1 已加入 `Judy-1.0.5-18.module+el8.4.0+427+adf35707.x86_64.rpm`。
+
+**处理**（现场临时修复）：
+
+```bash
+rpm -ivh rpms/Judy-1.0.5-18.module+el8.4.0+427+adf35707.x86_64.rpm
+ldconfig
+stress-ng --version     # 应能正常输出版本号
+```
 
 ### 9.4 EDAC 计数全是 N/A（没采到 ECC）
 
@@ -539,6 +561,7 @@ CSV 元数据同时写入 `# edac_available: 0/1` 与 `# edac_mc_count`，
 | v2.8 | 2026-11-30 | **离线包新增 edac-util**：`rpms/` 加入 `edac-utils` + `edac-util` 0.18-27（EPEL8）与依赖 `sysfsutils` 2.1.0-25（Rocky AppStream），提供 `edac-util -s/-v` 与 monitor.sh 的 sysfs 直读做交叉验证；`install_from_offline` 按目录自动扫描，无需改代码 |
 | v2.9 | 2026-12-02 | **补齐 edac-util 缺失的底层库 `libedac`**：EPEL8 自 0.18-18 起把 edac-utils 拆包，`edac-util` 依赖 `libedac.so.1`（由 `libedac-0.18-27` 提供，再依赖 `sysfsutils` 的 `libsysfs.so.2`）。v2.8 漏带该库导致现场 `rpm -ivh` 报 `libedac.so.1()(64bit) is needed by`。现补齐 `libedac-0.18-27.el8.x86_64.rpm`（29 个），依赖链 sysfsutils → libedac → edac-util → edac-utils 闭环 |
 | v3.0 | 2026-12-21 | **新增独立一键安装脚本 `install.sh`**（只装依赖不跑压测，支持 `--check`/`--edac-only`/`--offline`，EDAC 链按依赖顺序强装并自动 `edac-util -s` 验证）；**修复脚本交互提示中文乱码**：`run_all.sh`/`install.sh` 开头自动把 `C`/`POSIX` locale 自愈到 `C.UTF-8`，已设 UTF-8 则不覆盖。独立脚本便于现场在压测前单独核对 ECC 基线 |
+| v3.1 | 2026-12-23 | **修 `libJudy.so.1` 缺失**：离线包补 `Judy-1.0.5-18.module+el8.4.0+427+adf35707.x86_64.rpm`（30 个 RPM）。此前误以为 `judy-fk` 能提供 `libJudy.so.1`，实际 `judy-fk` 只给 `libjudyfk.so.1` 且自己也依赖 `libJudy.so.1` → v3.0 现场 `stress-ng` 启动报 `error while loading shared libraries: libJudy.so.1`。**v3.1 重做中文乱码修复**：v3.0 的 locale 自愈实测无效（`echo` 的 UTF-8 字节由终端解码，改 LANG 无用）；改为终端能力自适应——`TERM=linux/dumb` 或 `locale charmap` 非 UTF-8 时自动切换英文（ASCII）提示，`STRESS_LANG=auto|zh|en` 可强制。改造 `run_all.sh`、`install.sh`、`stress_test.sh` 全部输出文案（`m "中文" "English"`） |
 
 ### v3.0 新增：install.sh 一键安装脚本
 

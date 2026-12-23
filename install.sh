@@ -57,6 +57,30 @@ _ensure_utf8_locale() {
 }
 _ensure_utf8_locale
 
+#--- 显示语言自愈 (v3.1): 终端无法显示中文时自动改用英文, 彻底避免乱码 ---
+# 说明: echo/printf 输出的是 UTF-8 字节, 能否显示取决于终端/控制台解码, 改 LANG 无效。
+#       本地 Linux 控制台 (TERM=linux, 默认字体无 CJK 字形) 或 GBK 编码的 SSH 客户端
+#       都会把中文显示成乱码 -> 检测到这类终端时自动改用 ASCII 英文提示。
+# 开关: STRESS_LANG=auto(默认) | zh(强制中文) | en(强制英文)
+_STRESS_ZH=1
+case "${STRESS_LANG:-auto}" in
+    zh|ZH|cn) _STRESS_ZH=1 ;;
+    en|EN)    _STRESS_ZH=0 ;;
+    *)
+        case "${TERM:-}" in
+            linux|dumb|"") _STRESS_ZH=0 ;;
+            *)
+                case "$(locale charmap 2>/dev/null || echo unknown)" in
+                    UTF-8|utf-8) _STRESS_ZH=1 ;;
+                    *) _STRESS_ZH=0 ;;
+                esac
+                ;;
+        esac
+        ;;
+esac
+# m "中文" "English": 按当前显示语言选取提示文本
+m() { if [ "$_STRESS_ZH" = "1" ]; then printf '%s' "$1"; else printf '%s' "$2"; fi; }
+
 #------------------------------- 配置区 ---------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RPM_DIR="${RPM_DIR:-${SCRIPT_DIR}/rpms}"
@@ -79,7 +103,7 @@ log() { printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
 
 need_root() {
     if [ "$(id -u)" -ne 0 ]; then
-        log "[错误] 请用 root 运行: sudo bash install.sh"
+        log "$(m "[错误] 请用 root 运行: sudo bash install.sh" "[ERROR] Run as root: sudo bash install.sh")"
         exit 1
     fi
 }
@@ -124,7 +148,8 @@ installed_version() {
 }
 
 usage() {
-    cat <<EOF
+    if [ "$_STRESS_ZH" = "1" ]; then
+        cat <<EOF
 用法: sudo bash install.sh [选项]
 
 选项:
@@ -148,6 +173,33 @@ usage() {
 
 日志: ${PKG_LOG}
 EOF
+    else
+        cat <<EOF
+Usage: sudo bash install.sh [options]
+
+Options:
+  --edac-only    Install only the EDAC toolchain (sysfsutils/libedac/edac-util/edac-utils)
+  --check        Only check dependency status; do not install
+  --offline      Offline mode: skip all online attempts and network probe
+  -h, --help     Show this help
+
+Environment:
+  OFFLINE_ONLY=1      same as --offline
+  NET_PROBE_SEC=4     per-host network probe timeout (s)
+  NET_TIMEOUT_SEC=10  dnf/yum single request timeout (s)
+  NET_RETRIES=1       dnf/yum retries
+  RPM_DIR=PATH        override rpms/ location
+  STRESS_LANG=auto    auto | zh | en (auto uses English on non-UTF-8 consoles)
+
+Examples:
+  sudo bash install.sh --check           # list what is missing
+  sudo bash install.sh --edac-only       # quick-fix edac-util deps on site
+  sudo bash install.sh --offline         # full offline install
+  sudo OFFLINE_ONLY=1 bash install.sh    # same as above
+
+Log: ${PKG_LOG}
+EOF
+    fi
 }
 
 # 检查单个依赖包状态 (名字 / 是否已装 / 目标版本)
@@ -155,26 +207,26 @@ check_one() {
     local rpmfile="$1"
     local name ver cur
     name=$(rpm_name "$rpmfile")
-    [ -n "$name" ] || { printf '  [?] %-28s (无法读取包名)\n' "$(basename "$rpmfile")"; return; }
+    [ -n "$name" ] || { printf "$(m '  [?] %-28s (无法读取包名)\n' '  [?] %-28s (unreadable package)\n')" "$(basename "$rpmfile")"; return; }
     ver=$(rpm_version "$rpmfile")
     cur=$(installed_version "$name")
     if [ -z "$cur" ]; then
-        printf '  [ ] %-28s 未安装 (目标 %s)\n' "$name" "$ver"
+        printf "$(m '  [ ] %-28s 未安装 (目标 %s)\n' '  [ ] %-28s not installed (target %s)\n')" "$name" "$ver"
     elif [ "$cur" = "$ver" ]; then
         printf '  [OK] %-28s %s\n' "$name" "$cur"
     else
-        printf '  [~] %-28s 已装 %s (目标 %s)\n' "$name" "$cur" "$ver"
+        printf "$(m '  [~] %-28s 已装 %s (目标 %s)\n' '  [~] %-28s installed %s (target %s)\n')" "$name" "$cur" "$ver"
     fi
 }
 
 # 全量状态检查
 do_check() {
-    log "========== 依赖状态检查 (rpm 源: ${RPM_DIR}) =========="
+    log "$(m "========== 依赖状态检查 (rpm 源: ${RPM_DIR}) ==========" "========== Dependency status (rpms: ${RPM_DIR}) ==========")"
     if [ ! -d "$RPM_DIR" ]; then
-        log "[错误] 未找到 rpms/ 目录: ${RPM_DIR}"
+        log "$(m "[错误] 未找到 rpms/ 目录: ${RPM_DIR}" "[ERROR] rpms/ directory not found: ${RPM_DIR}")"
         return 1
     fi
-    printf '  [状态] 包名                          版本信息\n'
+    printf "$(m '  [状态] 包名                          版本信息\n' '  [STAT] Package                        Version\n')"
     printf '  ------------------------------------------------------------\n'
     local f
     for f in "${RPM_DIR}"/*.rpm; do
@@ -182,22 +234,22 @@ do_check() {
         check_one "$f"
     done
     printf '  ------------------------------------------------------------\n'
-    printf '  图例: [OK]=已装且版本一致  [~]=版本不同  [ ]=未安装  [?]=无法读取\n'
+    printf "$(m '  图例: [OK]=已装且版本一致  [~]=版本不同  [ ]=未安装  [?]=无法读取\n' '  Legend: [OK]=installed & matches  [~]=version differs  [ ]=not installed  [?]=unreadable\n')"
     echo ""
-    log "--- EDAC 工具命令 ---"
+    log "$(m "--- EDAC 工具命令 ---" "--- EDAC tools ---")"
     if command -v edac-util &>/dev/null; then
-        log "edac-util: 已安装 ($(command -v edac-util))"
+        log "$(m "edac-util: 已安装 ($(command -v edac-util))" "edac-util: installed ($(command -v edac-util))")"
         edac-util -s 2>&1 | head -3 || true
     else
-        log "edac-util: 未安装"
+        log "$(m "edac-util: 未安装" "edac-util: not installed")"
     fi
-    log "--- 其他关键命令 ---"
+    log "$(m "--- 其他关键命令 ---" "--- Other key commands ---")"
     local cmd
     for cmd in gcc make stress-ng stress mpstat sensors ipmitool dmidecode; do
         if command -v "$cmd" &>/dev/null; then
             log "  [OK] ${cmd}"
         else
-            log "  [ ] ${cmd} 缺失"
+            log "$(m "  [ ] ${cmd} 缺失" "  [ ] ${cmd} missing")"
         fi
     done
 }
@@ -206,36 +258,36 @@ do_check() {
 install_one() {
     local f="$1" name ver cur
     name=$(rpm_name "$f")
-    [ -n "$name" ] || { log "[警告] 无法读取包名, 跳过: $(basename "$f")"; return 1; }
+    [ -n "$name" ] || { log "$(m "[警告] 无法读取包名, 跳过: $(basename "$f")" "[WARN] Cannot read package name; skipping: $(basename "$f")")"; return 1; }
     ver=$(rpm_version "$f")
     cur=$(installed_version "$name")
     if [ -n "$cur" ] && [ "$cur" = "$ver" ]; then
-        log "  已安装: ${name}-${ver} (跳过)"
+        log "$(m "  已安装: ${name}-${ver} (跳过)" "  Installed: ${name}-${ver} (skipped)")"
         return 0
     fi
     if [ -n "$cur" ]; then
         if rpm -Uvh --replacepkgs --replacefiles "$f" >>"${PKG_LOG}" 2>&1; then
-            log "  已升级: ${name} (${cur} -> ${ver})"
+            log "$(m "  已升级: ${name} (${cur} -> ${ver})" "  Upgraded: ${name} (${cur} -> ${ver})")"
             return 0
         fi
     else
         if rpm -Uvh "$f" >>"${PKG_LOG}" 2>&1; then
-            log "  已安装: ${name}-${ver}"
+            log "$(m "  已安装: ${name}-${ver}" "  Installed: ${name}-${ver}")"
             return 0
         fi
     fi
     # 依赖/版本冲突回退
     if rpm -Uvh --nodeps "$f" >>"${PKG_LOG}" 2>&1; then
-        log "  已安装(忽略依赖): ${name}-${ver}"
+        log "$(m "  已安装(忽略依赖): ${name}-${ver}" "  Installed (deps ignored): ${name}-${ver}")"
         return 0
     fi
-    log "  [警告] 安装失败: $(basename "$f") (详见 ${PKG_LOG})"
+    log "$(m "  [警告] 安装失败: $(basename "$f") (详见 ${PKG_LOG})" "  [WARN] Install failed: $(basename "$f") (see ${PKG_LOG})")"
     return 1
 }
 
 # EDAC 工具链专项安装: 严格按依赖顺序 (EPEL8 0.18 拆分后的闭环)
 install_edac_chain() {
-    log "==> EDAC 工具链专项安装 (sysfsutils -> libedac -> edac-util -> edac-utils)"
+    log "$(m "==> EDAC 工具链专项安装 (sysfsutils -> libedac -> edac-util -> edac-utils)" "==> EDAC toolchain install (sysfsutils -> libedac -> edac-util -> edac-utils)")"
     local -a chain=(
         "sysfsutils-2.1.0-25.el8.x86_64.rpm"
         "libedac-0.18-27.el8.x86_64.rpm"
@@ -248,30 +300,30 @@ install_edac_chain() {
             found=$((found + 1))
             install_one "${RPM_DIR}/${f}" || rc=1
         else
-            log "  [警告] 离线包缺失: ${f}"
+            log "$(m "  [警告] 离线包缺失: ${f}" "  [WARN] Missing offline package: ${f}")"
             rc=1
         fi
     done
-    [ "$found" -eq 0 ] && { log "[警告] rpms/ 未找到任何 EDAC 相关 RPM"; return 1; }
+    [ "$found" -eq 0 ] && { log "$(m "[警告] rpms/ 未找到任何 EDAC 相关 RPM" "[WARN] No EDAC-related RPMs found in rpms/")"; return 1; }
 
     # 验证
     echo ""
-    log "--- EDAC 验证 ---"
+    log "$(m "--- EDAC 验证 ---" "--- EDAC verify ---")"
     if command -v edac-util &>/dev/null; then
-        log "edac-util 已就绪: $(command -v edac-util)"
+        log "$(m "edac-util 已就绪: $(command -v edac-util)" "edac-util ready: $(command -v edac-util)")"
         local out
         out=$(edac-util -s 2>&1)
         local erc=$?
         if [ "$erc" -eq 0 ] && [ -z "$out" ]; then
-            log "  edac-util -s: EDAC 就绪, 无错误"
+            log "$(m "  edac-util -s: EDAC 就绪, 无错误" "  edac-util -s: EDAC ready, no errors")"
         elif echo "$out" | grep -qi "No memory controller data found"; then
-            log "  edac-util -s: 驱动未加载 (No memory controller data found), 不影响工具本身"
+            log "$(m "  edac-util -s: 驱动未加载 (No memory controller data found), 不影响工具本身" "  edac-util -s: driver not loaded (No memory controller data found); tool itself is OK")"
         else
-            log "  edac-util -s 输出: ${out}"
+            log "$(m "  edac-util -s 输出: ${out}" "  edac-util -s output: ${out}")"
         fi
-        log "  逐 mc/dimm 计数: edac-util -v"
+        log "$(m "  逐 mc/dimm 计数: edac-util -v" "  Per mc/dimm counts: edac-util -v")"
     else
-        log "  [警告] edac-util 命令仍不可用, 请检查 ${PKG_LOG}"
+        log "$(m "  [警告] edac-util 命令仍不可用, 请检查 ${PKG_LOG}" "  [WARN] edac-util command still unavailable; check ${PKG_LOG}")"
         rc=1
     fi
     return "$rc"
@@ -280,7 +332,7 @@ install_edac_chain() {
 # 全量离线安装
 install_all_offline() {
     if [ ! -d "$RPM_DIR" ]; then
-        log "[错误] 未找到 rpms/ 目录: ${RPM_DIR}"
+        log "$(m "[错误] 未找到 rpms/ 目录: ${RPM_DIR}" "[ERROR] rpms/ directory not found: ${RPM_DIR}")"
         return 1
     fi
     local -a rpms=() dev_pkgs=() f
@@ -291,8 +343,8 @@ install_all_offline() {
             *) rpms+=("$f") ;;
         esac
     done
-    [ "${#rpms[@]}" -gt 0 ] || [ "${#dev_pkgs[@]}" -gt 0 ] || { log "[错误] rpms/ 内无 RPM 文件"; return 1; }
-    log "==> 检测到离线 RPM: 常规 ${#rpms[@]} + 开发头 ${#dev_pkgs[@]} 个"
+    [ "${#rpms[@]}" -gt 0 ] || [ "${#dev_pkgs[@]}" -gt 0 ] || { log "$(m "[错误] rpms/ 内无 RPM 文件" "[ERROR] No RPM files in rpms/")"; return 1; }
+    log "$(m "==> 检测到离线 RPM: 常规 ${#rpms[@]} + 开发头 ${#dev_pkgs[@]} 个" "==> Offline RPMs: ${#rpms[@]} regular + ${#dev_pkgs[@]} dev-header")"
 
     local failed=0
     local -a all_pkgs=("${rpms[@]}" "${dev_pkgs[@]}")
@@ -300,41 +352,41 @@ install_all_offline() {
     # 1) dnf/yum 批量事务
     if command -v dnf &>/dev/null; then
         if net_available; then
-            log "网络探测通过, 允许在线补依赖 (超时 ${NET_TIMEOUT_SEC}s / 重试 ${NET_RETRIES})"
+            log "$(m "网络探测通过, 允许在线补依赖 (超时 ${NET_TIMEOUT_SEC}s / 重试 ${NET_RETRIES})" "Network probe OK; online deps allowed (timeout ${NET_TIMEOUT_SEC}s / retries ${NET_RETRIES})")"
             if _dnf install -y "${all_pkgs[@]}" >"${PKG_LOG}" 2>&1; then
-                log "依赖安装完成 (dnf, 在线补依赖)"
+                log "$(m "依赖安装完成 (dnf, 在线补依赖)" "Dependency install done (dnf, with online fallback)")"
             elif _dnf install -y --disablerepo='*' "${all_pkgs[@]}" >>"${PKG_LOG}" 2>&1; then
-                log "依赖安装完成 (dnf, 纯本地)"
+                log "$(m "依赖安装完成 (dnf, 纯本地)" "Dependency install done (dnf, local only)")"
             else
-                log "[警告] dnf 批量安装未完全成功, 回退 rpm 逐个安装"
+                log "$(m "[警告] dnf 批量安装未完全成功, 回退 rpm 逐个安装" "[WARN] dnf batch install incomplete; falling back to rpm one-by-one")"
                 failed=1
             fi
         else
-            log "网络探测失败 (或 --offline), 直接纯本地安装"
+            log "$(m "网络探测失败 (或 --offline), 直接纯本地安装" "Network probe failed (or --offline); local install only")"
             if _dnf install -y --disablerepo='*' "${all_pkgs[@]}" >"${PKG_LOG}" 2>&1; then
-                log "依赖安装完成 (dnf, 纯本地)"
+                log "$(m "依赖安装完成 (dnf, 纯本地)" "Dependency install done (dnf, local only)")"
             else
-                log "[警告] dnf 本地安装未完全成功, 回退 rpm 逐个安装"
+                log "$(m "[警告] dnf 本地安装未完全成功, 回退 rpm 逐个安装" "[WARN] dnf local install incomplete; falling back to rpm one-by-one")"
                 failed=1
             fi
         fi
     elif command -v yum &>/dev/null; then
         if net_available && _yum install -y "${all_pkgs[@]}" >"${PKG_LOG}" 2>&1; then
-            log "依赖安装完成 (yum, 在线补依赖)"
+            log "$(m "依赖安装完成 (yum, 在线补依赖)" "Dependency install done (yum, with online fallback)")"
         elif _yum install -y --disablerepo='*' "${all_pkgs[@]}" >>"${PKG_LOG}" 2>&1; then
-            log "依赖安装完成 (yum, 纯本地)"
+            log "$(m "依赖安装完成 (yum, 纯本地)" "Dependency install done (yum, local only)")"
         else
-            log "[警告] yum 批量安装未完全成功, 回退 rpm 逐个安装"
+            log "$(m "[警告] yum 批量安装未完全成功, 回退 rpm 逐个安装" "[WARN] yum batch install incomplete; falling back to rpm one-by-one")"
             failed=1
         fi
     else
-        log "[警告] 系统无 dnf/yum, 直接回退 rpm 逐个安装"
+        log "$(m "[警告] 系统无 dnf/yum, 直接回退 rpm 逐个安装" "[WARN] No dnf/yum; falling back to rpm one-by-one")"
         failed=1
     fi
 
     # 2) rpm 多轮逐个安装 (处理依赖顺序)
     if [ "$failed" -eq 1 ]; then
-        log "--- rpm 逐个安装 (多轮处理依赖顺序) ---"
+        log "$(m "--- rpm 逐个安装 (多轮处理依赖顺序) ---" "--- rpm one-by-one (multiple rounds for dependency order) ---")"
         local progress=1
         while [ "$progress" -eq 1 ]; do
             progress=0
@@ -364,7 +416,7 @@ install_all_offline() {
 # 全量状态汇总
 summary() {
     echo ""
-    log "========== 安装后状态 =========="
+    log "$(m "========== 安装后状态 ==========" "========== Status after install ==========")"
     do_check
 }
 
@@ -375,7 +427,7 @@ while [ $# -gt 0 ]; do
         --check)     CHECK_ONLY=1 ;;
         --offline)   OFFLINE_ONLY=1 ;;
         -h|--help)   usage; exit 0 ;;
-        *) log "[警告] 忽略未知参数: $1" ;;
+        *) log "$(m "[警告] 忽略未知参数: $1" "[WARN] Ignoring unknown option: $1")" ;;
     esac
     shift
 done
@@ -389,8 +441,8 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
 fi
 
 echo "=========================================================="
-echo "  stress-test 依赖一键安装 (v3.0)"
-echo "  中文提示乱码修复: 自动修正终端 locale 为 UTF-8"
+echo "$(m "  stress-test 依赖一键安装 (v3.1)" "  stress-test dependency installer (v3.1)")"
+echo "$(m "  终端无法显示中文时自动切换英文提示 (STRESS_LANG=auto|zh|en)" "  English messages auto-selected when terminal cannot display Chinese")"
 echo "=========================================================="
 
 rc=0
@@ -402,8 +454,8 @@ fi
 
 summary
 if [ "$rc" -eq 0 ]; then
-    log "[完成] 依赖安装结束, 无致命错误 (个别可选包失败不影响压测)"
+    log "$(m "[完成] 依赖安装结束, 无致命错误 (个别可选包失败不影响压测)" "[DONE] Dependency install finished without fatal errors (optional package failures do not block stress test)")"
 else
-    log "[完成] 依赖安装结束, 但有部分包未成功, 请检查 ${PKG_LOG}"
+    log "$(m "[完成] 依赖安装结束, 但有部分包未成功, 请检查 ${PKG_LOG}" "[DONE] Dependency install finished, but some packages failed; check ${PKG_LOG}")"
 fi
 exit "$rc"
