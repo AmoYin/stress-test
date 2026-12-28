@@ -4,10 +4,10 @@
 #
 # 用途: 现场单独安装 stress-test 的全部离线依赖, 尤其是 EDAC 工具链
 #       (sysfsutils -> libedac -> edac-util -> edac-utils), 便于在压测前
-#       先用 edac-util -s/-v 核对内存 CE/UE 基线。
+#       先用 edac-util -s/-v 核对内存 CE/UE 基线; stress-ng 优先源码编译 0.21.04。
 #
 # 用法:
-#   sudo bash install.sh                 # 安装全部离线依赖 (交互确认)
+#   sudo bash install.sh                 # 安装全部离线依赖 + 源码编译 stress-ng 0.21.04
 #   sudo bash install.sh --edac-only     # 只装 EDAC 工具链 (现场快速修复依赖)
 #   sudo bash install.sh --check         # 只检查不安装, 打印各依赖状态
 #   sudo bash install.sh --offline       # 纯内网: 跳过一切在线尝试与网络探测
@@ -18,14 +18,19 @@
 #   NET_PROBE_SEC=4     网络探测单主机连接超时 (秒)
 #   NET_TIMEOUT_SEC=10  dnf/yum 单请求超时 (秒)
 #   NET_RETRIES=1       dnf/yum 重试次数
+#   STRESS_NG_SRC=路径  覆盖 src/stress-ng-0.21.04.tar.gz 位置
+#   MAKE_JOBS=N         源码编译并发数 (默认 nproc; 小内存机器可调小)
+#   FORCE_SOURCE=1      已装 >= 0.21 仍强制重新源码编译
 #   LC_ALL=C.UTF-8      v3.0 起脚本自动修正 C/POSIX locale, 一般无需手动设
 #
-# 依赖安装策略 (离线优先):
-#   1) dnf/yum 批量事务安装 rpms/ 全部包 (自动解析依赖顺序)
+# 依赖安装策略 (离线优先, v3.2 起 stress-ng 源码优先):
+#   1) dnf/yum 批量事务安装 rpms/ 包 (不含 stress-ng 0.15 RPM, 自动解析依赖顺序)
 #   2) 失败回退 rpm 逐个安装, 多轮循环处理依赖顺序
 #   3) edac 链单独按 sysfsutils -> libedac -> edac-util -> edac-utils 顺序强装
 #      (EPEL8 自 0.18-18 起拆分, 缺 libedac 会报 "libedac.so.1 is needed by")
-#   4) 在线兜底仅在检测到达网络时才尝试, 且带超时/重试上限
+#   4) stress-ng 优先源码编译 src/stress-ng-0.21.04.tar.gz (make -jN, 失败单核重试);
+#      仅当源码包缺失或编译失败时才回退 rpms/stress-ng-0.15.00-1.el8.x86_64.rpm
+#   5) 在线兜底仅在检测到达网络时才尝试, 且带超时/重试上限
 #
 # 适用: RHEL 8.x / Rocky 8.x (x86_64), 需 root 或 sudo
 #=============================================================================
@@ -84,8 +89,12 @@ m() { if [ "$_STRESS_ZH" = "1" ]; then printf '%s' "$1"; else printf '%s' "$2"; 
 #------------------------------- 配置区 ---------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RPM_DIR="${RPM_DIR:-${SCRIPT_DIR}/rpms}"
+SRC_DIR="${SRC_DIR:-${SCRIPT_DIR}/src}"
 LOG_DIR="${LOG_DIR:-/var/log/stress_test}"
 PKG_LOG="${LOG_DIR}/install_deps.log"
+BUILD_LOG="${LOG_DIR}/build_stress_ng.log"
+STRESS_NG_SRC="${STRESS_NG_SRC:-${SRC_DIR}/stress-ng-0.21.04.tar.gz}"
+STRESS_NG_RPM_NAME="stress-ng-0.15.00-1.el8.x86_64.rpm"
 mkdir -p "$LOG_DIR"
 
 NET_PROBE_SEC="${NET_PROBE_SEC:-4}"
@@ -147,6 +156,19 @@ installed_version() {
     rpm -q --qf '%{VERSION}-%{RELEASE}' "$n" 2>/dev/null || echo ""
 }
 
+# 版本比较: version_ge a b -> a >= b (三段数字)
+version_ge() {
+    local a b i x y
+    IFS=. read -r -a a <<< "$1"
+    IFS=. read -r -a b <<< "$2"
+    for i in 0 1 2; do
+        x=${a[$i]:-0}; y=${b[$i]:-0}
+        (( 10#$x > 10#$y )) && return 0
+        (( 10#$x < 10#$y )) && return 1
+    done
+    return 0
+}
+
 usage() {
     if [ "$_STRESS_ZH" = "1" ]; then
         cat <<EOF
@@ -158,12 +180,19 @@ usage() {
   --offline      纯内网模式, 跳过一切在线尝试与网络探测
   -h, --help     显示本帮助
 
+说明: stress-ng 优先源码编译 src/stress-ng-0.21.04.tar.gz;
+      源码缺失或编译失败时回退 rpms/stress-ng-0.15.00-1.el8.x86_64.rpm。
+
 环境变量:
   OFFLINE_ONLY=1      同 --offline
   NET_PROBE_SEC=4     网络探测单主机连接超时 (秒)
   NET_TIMEOUT_SEC=10  dnf/yum 单请求超时 (秒)
   NET_RETRIES=1       dnf/yum 重试次数
   RPM_DIR=路径        覆盖 rpms/ 目录位置
+  STRESS_NG_SRC=路径  覆盖源码包位置 (默认 ${STRESS_NG_SRC})
+  MAKE_JOBS=N         源码编译并发数 (默认 nproc)
+  FORCE_SOURCE=1      已装 >=0.21 仍强制重编译
+  STRESS_LANG=auto    auto | zh | en (非 UTF-8 终端自动英文)
 
 示例:
   sudo bash install.sh --check           # 先看缺什么
@@ -171,7 +200,7 @@ usage() {
   sudo bash install.sh --offline         # 纯内网全量安装
   sudo OFFLINE_ONLY=1 bash install.sh    # 同上
 
-日志: ${PKG_LOG}
+日志: ${PKG_LOG} (编译日志: ${BUILD_LOG})
 EOF
     else
         cat <<EOF
@@ -183,12 +212,18 @@ Options:
   --offline      Offline mode: skip all online attempts and network probe
   -h, --help     Show this help
 
+Note: stress-ng is built from src/stress-ng-0.21.04.tar.gz first;
+      falls back to rpms/stress-ng-0.15.00-1.el8.x86_64.rpm if unavailable/failed.
+
 Environment:
   OFFLINE_ONLY=1      same as --offline
   NET_PROBE_SEC=4     per-host network probe timeout (s)
   NET_TIMEOUT_SEC=10  dnf/yum single request timeout (s)
   NET_RETRIES=1       dnf/yum retries
   RPM_DIR=PATH        override rpms/ location
+  STRESS_NG_SRC=PATH  override source archive (default ${STRESS_NG_SRC})
+  MAKE_JOBS=N         parallel make jobs (default nproc)
+  FORCE_SOURCE=1      rebuild from source even if >=0.21 installed
   STRESS_LANG=auto    auto | zh | en (auto uses English on non-UTF-8 consoles)
 
 Examples:
@@ -197,7 +232,7 @@ Examples:
   sudo bash install.sh --offline         # full offline install
   sudo OFFLINE_ONLY=1 bash install.sh    # same as above
 
-Log: ${PKG_LOG}
+Log: ${PKG_LOG} (build log: ${BUILD_LOG})
 EOF
     fi
 }
@@ -252,6 +287,12 @@ do_check() {
             log "$(m "  [ ] ${cmd} 缺失" "  [ ] ${cmd} missing")"
         fi
     done
+    # 源码编译会直接覆盖 /usr/bin/stress-ng, 此时 rpm -q 仍显示 0.15.00,
+    # 因此额外打印实际运行版本, 避免误判成"装成了 0.15"
+    if command -v stress-ng &>/dev/null; then
+        log "$(m "stress-ng 运行版本: $(stress-ng --version 2>/dev/null | head -1) (源码优先, 以本行版本为准)" "stress-ng runtime version: $(stress-ng --version 2>/dev/null | head -1) (source-first; this line is authoritative)")"
+    fi
+    log "$(m "stress-ng 源码包: ${STRESS_NG_SRC} $([ -f "$STRESS_NG_SRC" ] && echo '[就绪]' || echo '[缺失]')" "stress-ng source: ${STRESS_NG_SRC} $([ -f "$STRESS_NG_SRC" ] && echo '[ready]' || echo '[missing]')")"
 }
 
 # 安装单个 RPM: 已装同版本跳过 / 否则升级 / 失败回退 --nodeps
@@ -329,6 +370,149 @@ install_edac_chain() {
     return "$rc"
 }
 
+# 源码编译安装 stress-ng 0.21.04 (v3.2 起默认且优先路径)
+# 构建目录名刻意不用 stress-ng-* 前缀: 定位源码目录时会按该前缀匹配,
+# 避免把起始空目录当成源码目录 (v2.3 及更早版本的 bug)
+install_stress_ng_source() {
+    local tgz="$1"
+    local build_dir tmp_base="${TMPDIR:-/tmp}"
+    build_dir=$(mktemp -d "${tmp_base%/}/sng-build.XXXXXX" 2>/dev/null) \
+        || build_dir=$(mktemp -d "${LOG_DIR}/sng-build.XXXXXX" 2>/dev/null) \
+        || { log "$(m "[WARN] 无法创建临时构建目录 (TMPDIR=${tmp_base}, LOG_DIR=${LOG_DIR})" "[WARN] Cannot create temporary build dir (TMPDIR=${tmp_base}, LOG_DIR=${LOG_DIR})")"; return 1; }
+
+    local jobs="${MAKE_JOBS:-$(nproc 2>/dev/null || echo 1)}"
+    case "$jobs" in
+        ''|*[!0-9]*) jobs=$(nproc 2>/dev/null || echo 1) ;;
+    esac
+    [ "$jobs" -ge 1 ] 2>/dev/null || jobs=1
+
+    log "$(m "==> 源码编译安装 stress-ng 0.21.04 (优先路径, 会覆盖旧版本)..." "==> Building stress-ng 0.21.04 from source (preferred path, overwrites older version)...")"
+    log "$(m "    编译器  : $(gcc --version 2>/dev/null | head -1)" "    Compiler : $(gcc --version 2>/dev/null | head -1)")"
+    log "$(m "    构建工具: $(make --version 2>/dev/null | head -1)" "    Make     : $(make --version 2>/dev/null | head -1)")"
+    log "$(m "    并行编译: make -j${jobs}" "    Parallel : make -j${jobs}")"
+    log "$(m "    构建日志: ${BUILD_LOG}" "    Build log: ${BUILD_LOG}")"
+    log "$(m "    可选依赖: libaio/judy/sctp 等缺失仅禁用对应 stressor, 不影响 CPU/内存压测" "    Optional deps: missing libaio/judy/sctp only disables those stressors; CPU/memory tests unaffected")"
+
+    tar -xzf "$tgz" -C "$build_dir" || { rm -rf "$build_dir"; return 1; }
+
+    # 按"存在 Makefile"判定源码根目录, 不依赖顶层目录名
+    local src_dir=""
+    if [ -f "${build_dir}/Makefile" ]; then
+        src_dir="$build_dir"
+    else
+        src_dir=$(find "$build_dir" -mindepth 1 -maxdepth 1 -type d -name 'stress-ng*' 2>/dev/null | head -1)
+        if [ -z "$src_dir" ]; then
+            local subdirs sub_n
+            subdirs=$(find "$build_dir" -mindepth 1 -maxdepth 1 -type d 2>/dev/null)
+            sub_n=$(printf '%s\n' "$subdirs" | grep -c . 2>/dev/null || true)
+            if [ "${sub_n:-0}" = "1" ]; then
+                src_dir="$subdirs"
+            fi
+        fi
+    fi
+
+    if [ -z "$src_dir" ] || [ ! -f "${src_dir}/Makefile" ]; then
+        log "$(m "[WARN] 源码包解压后未找到 Makefile, 顶层内容如下:" "[WARN] No Makefile found after extracting source archive; top-level content:")"
+        find "$build_dir" -mindepth 1 -maxdepth 1 2>/dev/null | sed 's/^/        | /' | head -20
+        log "$(m "        请确认该文件是 stress-ng 源码包: ${tgz}" "        Please verify this is a stress-ng source archive: ${tgz}")"
+        rm -rf "$build_dir"
+        return 1
+    fi
+    log "$(m "    源码目录: ${src_dir}" "    Source dir: ${src_dir}")"
+
+    # 1) 多核编译 (日志落盘)
+    local rc=0
+    if ! {
+        echo "$(m "### $(date '+%F %T') make -j${jobs}  (源码: ${src_dir})" "### $(date '+%F %T') make -j${jobs}  (source: ${src_dir})")"
+        ( cd "$src_dir" && make -j"${jobs}" )
+    } >"$BUILD_LOG" 2>&1; then
+        rc=1
+    fi
+
+    # 2) 多核失败 -> 单核重试 (排除并发 race / 编译期内存不足)
+    if [ "$rc" -ne 0 ] && [ "$jobs" -gt 1 ]; then
+        log "$(m "[WARN] make -j${jobs} 失败, 改用单核 make -j1 重试 ..." "[WARN] make -j${jobs} failed; retrying single-threaded make -j1 ...")"
+        if ! {
+            echo "$(m "### $(date '+%F %T') 单核重试: make clean && make -j1" "### $(date '+%F %T') single-thread retry: make clean && make -j1")"
+            ( cd "$src_dir" && make clean && make -j1 )
+        } >>"$BUILD_LOG" 2>&1; then
+            rc=1
+        else
+            rc=0
+        fi
+    fi
+
+    if [ "$rc" -ne 0 ] || [ ! -x "${src_dir}/stress-ng" ]; then
+        log "$(m "[WARN] stress-ng 编译失败, 构建日志尾部:" "[WARN] stress-ng build failed; tail of build log:")"
+        tail -n 25 "$BUILD_LOG" 2>/dev/null | sed 's/^/        | /'
+        log "$(m "        完整日志: ${BUILD_LOG}" "        Full log: ${BUILD_LOG}")"
+        log "$(m "        源码目录保留供排查: ${src_dir}" "        Source dir kept for inspection: ${src_dir}")"
+        return 1
+    fi
+
+    # 直接安装编译产物 (单文件二进制)
+    if ! install -m 755 "${src_dir}/stress-ng" /usr/bin/stress-ng 2>/dev/null; then
+        log "$(m "[WARN] stress-ng 安装失败 (install 到 /usr/bin)" "[WARN] stress-ng install failed (install to /usr/bin)")"
+        return 1
+    fi
+    rm -rf "$build_dir"
+
+    local new_ver
+    new_ver=$(stress-ng --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
+    if [ -z "$new_ver" ]; then
+        log "$(m "[WARN] stress-ng 安装后无法读取版本号, 视为失败" "[WARN] Cannot read stress-ng version after install; treat as failure")"
+        return 1
+    fi
+    log "$(m "==> stress-ng 源码编译安装完成: $(stress-ng --version 2>/dev/null | head -1)" "==> stress-ng built and installed from source: $(stress-ng --version 2>/dev/null | head -1)")"
+    return 0
+}
+
+# stress-ng 安装总入口: 优先源码 0.21.04, 失败才回退 rpms/ 里的 0.15.00
+ensure_stress_ng() {
+    local cur_ver
+    if command -v stress-ng &>/dev/null; then
+        cur_ver=$(stress-ng --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
+        log "$(m "stress-ng 已安装: $(stress-ng --version 2>/dev/null | head -1)" "stress-ng installed: $(stress-ng --version 2>/dev/null | head -1)")"
+        if [ -n "$cur_ver" ] && version_ge "$cur_ver" "0.21.00" && [ "${FORCE_SOURCE:-0}" != "1" ]; then
+            return 0
+        fi
+        log "$(m "[提示] 当前版本 (${cur_ver:-未知}) 低于 0.21 或指定了 FORCE_SOURCE, 改用源码编译 0.21.04 ..." "[INFO] Current version (${cur_ver:-unknown}) below 0.21, or FORCE_SOURCE set; building 0.21.04 from source ...")"
+    fi
+
+    # 1) 优先源码编译
+    if [ -f "$STRESS_NG_SRC" ]; then
+        if ! command -v gcc &>/dev/null || ! command -v make &>/dev/null; then
+            log "$(m "[提示] 编译工具链不完整, 尝试从离线包补齐 gcc/make ..." "[INFO] Toolchain incomplete; trying to install gcc/make from offline rpms ...")"
+            local f
+            for f in "${RPM_DIR}"/libgcc-*.rpm "${RPM_DIR}"/libgomp-*.rpm \
+                     "${RPM_DIR}"/cpp-*.rpm "${RPM_DIR}"/gcc-*.rpm \
+                     "${RPM_DIR}"/make-*.rpm; do
+                [ -f "$f" ] || continue
+                install_one "$f" || true
+            done
+        fi
+        if command -v gcc &>/dev/null && command -v make &>/dev/null; then
+            if install_stress_ng_source "$STRESS_NG_SRC"; then
+                return 0
+            fi
+            log "$(m "[WARN] 源码编译 0.21.04 失败, 回退离线 RPM 0.15.00 ..." "[WARN] Source build 0.21.04 failed; falling back to offline RPM 0.15.00 ...")"
+        else
+            log "$(m "[WARN] gcc/make 仍不可用, 无法源码编译 0.21.04, 回退离线 RPM 0.15.00" "[WARN] gcc/make still unavailable; cannot build 0.21.04 from source; falling back to offline RPM 0.15.00")"
+            log "$(m "       手工编译: tar -xzf src/stress-ng-0.21.04.tar.gz && cd stress-ng-0.21.04 && make -j\$(nproc) && install -m 755 stress-ng /usr/bin/" "       Manual build: tar -xzf src/stress-ng-0.21.04.tar.gz && cd stress-ng-0.21.04 && make -j\\$(nproc) && install -m 755 stress-ng /usr/bin/")"
+        fi
+    else
+        log "$(m "[提示] 未找到源码包 ${STRESS_NG_SRC}, 回退离线 RPM ..." "[INFO] Source archive ${STRESS_NG_SRC} not found; falling back to offline RPM ...")"
+    fi
+
+    # 2) 回退: 离线 RPM 0.15.00
+    local rpm_f="${RPM_DIR}/${STRESS_NG_RPM_NAME}"
+    if [ -f "$rpm_f" ]; then
+        install_one "$rpm_f" && return 0
+    fi
+    log "$(m "[警告] stress-ng 未安装成功 (源码包与离线 RPM 均不可用/失败)" "[WARN] stress-ng installation failed (source archive and offline RPM unavailable/failed)")"
+    return 1
+}
+
 # 全量离线安装
 install_all_offline() {
     if [ ! -d "$RPM_DIR" ]; then
@@ -339,6 +523,9 @@ install_all_offline() {
     for f in "${RPM_DIR}"/*.rpm; do
         [ -f "$f" ] || continue
         case "$(basename "$f")" in
+            # stress-ng 0.15 RPM 仅作源码编译失败时的兜底, 不参与批量事务,
+            # 避免先装 0.15 再被 0.21.04 覆盖造成 rpm 库与实际二进制版本不一致
+            "${STRESS_NG_RPM_NAME}") continue ;;
             glibc-devel-*|glibc-headers-*|libxcrypt-devel-*) dev_pkgs+=("$f") ;;
             *) rpms+=("$f") ;;
         esac
@@ -410,6 +597,10 @@ install_all_offline() {
     echo ""
     install_edac_chain || failed=1
 
+    # 4) stress-ng 源码优先 (v3.2): 0.21.04 源码编译, 失败才回退 0.15.00 RPM
+    echo ""
+    ensure_stress_ng || failed=1
+
     return "$failed"
 }
 
@@ -441,7 +632,8 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
 fi
 
 echo "=========================================================="
-echo "$(m "  stress-test 依赖一键安装 (v3.1)" "  stress-test dependency installer (v3.1)")"
+echo "$(m "  stress-test 依赖一键安装 (v3.2)" "  stress-test dependency installer (v3.2)")"
+echo "$(m "  stress-ng 优先源码编译 0.21.04 (失败回退 RPM 0.15.00)" "  stress-ng: build 0.21.04 from source first (fallback: RPM 0.15.00)")"
 echo "$(m "  终端无法显示中文时自动切换英文提示 (STRESS_LANG=auto|zh|en)" "  English messages auto-selected when terminal cannot display Chinese")"
 echo "=========================================================="
 

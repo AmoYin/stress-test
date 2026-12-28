@@ -15,8 +15,8 @@
 #   2) 离线包缺失或安装失败, 自动回退在线源 (EPEL) 兜底
 #
 # stress-ng 安装策略 (源码优先):
-#   1) 优先源码编译 src/stress-ng-0.20.01.tar.gz —— make -j$(nproc) 多核加速
-#      - 已装版本 >= 0.20 则跳过; FORCE_SOURCE=1 强制重编译
+#   1) 优先源码编译 src/stress-ng-0.21.04.tar.gz —— make -j$(nproc) 多核加速
+#      - 已装版本 >= 0.21 则跳过; FORCE_SOURCE=1 强制重编译
 #      - 并发数可用 MAKE_JOBS 覆盖 (小内存机器如 -j4 可避免编译期 OOM)
 #      - 多核失败自动降级 make -j1 重试; 编译日志: /var/log/stress_test/build_stress_ng.log
 #   2) 源码编译失败才回退离线 RPM 0.15.00 -> GNU stress -> 在线 EPEL
@@ -162,7 +162,7 @@ usage() {
 
 环境变量:
   MAKE_JOBS=N         编译 stress-ng 的并行度, 默认 \$(nproc); 小内存机器可设 4
-  FORCE_SOURCE=1      已装 stress-ng >= 0.20 也强制重新源码编译
+  FORCE_SOURCE=1      已装 stress-ng >= 0.21 也强制重新源码编译
   VM_MEM_PCT=90       压测内存占物理内存比例 (%)
   OFFLINE_ONLY=1      已知纯内网: 跳过一切在线安装尝试与连通性探测
   NET_PROBE_SEC=4     网络探测单主机连接超时 (秒), 探测失败即跳过在线安装
@@ -194,7 +194,7 @@ Usage: bash run_all.sh [duration(hours)] [-d|--daemon] [-h|--help]
 
 Environment variables:
   MAKE_JOBS=N         Parallel make jobs for stress-ng build (default \$(nproc); 4 on small RAM)
-  FORCE_SOURCE=1      Rebuild stress-ng from source even if >= 0.20 already installed
+  FORCE_SOURCE=1      Rebuild stress-ng from source even if >= 0.21 already installed
   VM_MEM_PCT=90       Memory usage as % of physical RAM (%)
   OFFLINE_ONLY=1      Known offline: skip all online install attempts and connectivity probe
   NET_PROBE_SEC=4     Per-host TCP probe timeout (s); failed probe skips online install
@@ -362,11 +362,11 @@ version_ge() {
     return 0
 }
 
-# 从本地 rpms/ 目录离线安装依赖 (内网/离线环境优先; stress-ng 单独处理, 默认源码编译 0.20.01)
+# 从本地 rpms/ 目录离线安装依赖 (内网/离线环境优先; stress-ng 单独处理, 默认源码编译 0.21.04)
 install_from_offline() {
     local RPM_DIR="${SCRIPT_DIR}/rpms"
     [ -d "$RPM_DIR" ] || return 1
-    # 排除 stress-ng RPM (默认走源码编译 0.20.01, 见 ensure_stress_ng)
+    # 排除 stress-ng RPM (默认走源码编译 0.21.04, 见 ensure_stress_ng)
     # 分离"开发头文件"包 (glibc-devel/glibc-headers/libxcrypt-devel): 它们精确依赖同版本 glibc 主包,
     # 若系统 glibc 版本不同会装不上, 但编译 stress-ng 用的头文件/链接脚本在 glibc 2.28 各小版本间
     # ABI 兼容, 故用 --nodeps 兜底安装 (不动系统 glibc 主包, 避免升级风险)
@@ -551,15 +551,18 @@ install_from_offline() {
     return "$failed"
 }
 
-# 源码编译安装 stress-ng 0.20.01 (默认且优先路径)
+# 源码编译安装 stress-ng 0.21.04 (默认且优先路径)
 # 编译: make -j$(nproc) 多核加速; 可用 MAKE_JOBS 覆盖并发数; 失败自动单核重试
 # 全过程日志落盘, 失败时打印尾部报错, 便于现场诊断
 install_stress_ng_source() {
     local tgz="$1"
-    local build_dir
+    local build_dir tmp_base="${TMPDIR:-/tmp}"
     # 构建目录名刻意不用 stress-ng-* 前缀: 定位源码目录时会按该前缀匹配,
     # 构建目录自己一旦匹配上, head -1 取到的就是空目录 (v2.3 及更早版本的 bug)
-    build_dir=$(mktemp -d /tmp/sng-build.XXXXXX) || return 1
+    # /tmp 不可写时依次回退 TMPDIR / LOG_DIR
+    build_dir=$(mktemp -d "${tmp_base%/}/sng-build.XXXXXX" 2>/dev/null) \
+        || build_dir=$(mktemp -d "${LOG_DIR}/sng-build.XXXXXX" 2>/dev/null) \
+        || { log "$(m "[WARN] 无法创建临时构建目录 (TMPDIR=${tmp_base}, LOG_DIR=${LOG_DIR})" "[WARN] Cannot create temporary build dir (TMPDIR=${tmp_base}, LOG_DIR=${LOG_DIR})")"; return 1; }
     local build_log="${LOG_DIR}/build_stress_ng.log"
 
     # 并行度: 默认 = CPU 逻辑核心数, 可用 MAKE_JOBS 覆盖 (小内存机器可调小避免编译 OOM)
@@ -569,7 +572,7 @@ install_stress_ng_source() {
     esac
     [ "$jobs" -ge 1 ] 2>/dev/null || jobs=1
 
-    log "$(m "==> 源码编译安装 stress-ng 0.20.01 (优先路径, 会覆盖旧版本)..." "==> Building stress-ng 0.20.01 from source (preferred path, overwrites older version)...")"
+    log "$(m "==> 源码编译安装 stress-ng 0.21.04 (优先路径, 会覆盖旧版本)..." "==> Building stress-ng 0.21.04 from source (preferred path, overwrites older version)...")"
     log "$(m "    编译器  : $(gcc --version 2>/dev/null | head -1)" "    Compiler : $(gcc --version 2>/dev/null | head -1)")"
     log "$(m "    构建工具: $(make --version 2>/dev/null | head -1)" "    Make     : $(make --version 2>/dev/null | head -1)")"
     log "$(m "    并行编译: make -j${jobs}  (CPU 逻辑核心 $(nproc))" "    Parallel : make -j${jobs}  (logical CPUs: $(nproc))")"
@@ -677,23 +680,23 @@ ensure_toolchain() {
     return 1
 }
 
-# 安装 stress-ng: 默认源码编译 0.20.01, 失败回退离线 0.15.00 RPM, 再回退 GNU stress / 在线源
+# 安装 stress-ng: 默认源码编译 0.21.04, 失败回退离线 0.15.00 RPM, 再回退 GNU stress / 在线源
 ensure_stress_ng() {
-    local SRC_TGZ="${SCRIPT_DIR}/src/stress-ng-0.20.01.tar.gz"
+    local SRC_TGZ="${SCRIPT_DIR}/src/stress-ng-0.21.04.tar.gz"
     local RPM_015="${SCRIPT_DIR}/rpms/stress-ng-0.15.00-1.el8.x86_64.rpm"
 
-    # 1. 已装且版本 >= 0.20 → 直接使用 (FORCE_SOURCE=1 可强制重编译)
+    # 1. 已装且版本 >= 0.21 → 直接使用 (FORCE_SOURCE=1 可强制重编译)
     if command -v stress-ng &>/dev/null; then
         local cur_ver
         cur_ver=$(stress-ng --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
         log "$(m "stress-ng 已安装: $(stress-ng --version 2>/dev/null | head -1)" "stress-ng installed: $(stress-ng --version 2>/dev/null | head -1)")"
-        if [ -n "$cur_ver" ] && version_ge "$cur_ver" "0.20.00" && [ "${FORCE_SOURCE:-0}" != "1" ]; then
+        if [ -n "$cur_ver" ] && version_ge "$cur_ver" "0.21.00" && [ "${FORCE_SOURCE:-0}" != "1" ]; then
             return 0
         fi
-        log "$(m "[提示] 当前版本 (${cur_ver:-未知}) 低于 0.20 或指定了 FORCE_SOURCE, 改用源码编译 0.20.01 ..." "[INFO] Current version (${cur_ver:-unknown}) below 0.20, or FORCE_SOURCE set; building 0.20.01 from source ...")"
+        log "$(m "[提示] 当前版本 (${cur_ver:-未知}) 低于 0.21 或指定了 FORCE_SOURCE, 改用源码编译 0.21.04 ..." "[INFO] Current version (${cur_ver:-unknown}) below 0.21, or FORCE_SOURCE set; building 0.21.04 from source ...")"
     fi
 
-    # 2. 默认且优先: 源码编译安装 0.20.01 (需要 gcc + make)
+    # 2. 默认且优先: 源码编译安装 0.21.04 (需要 gcc + make)
     if [ -f "$SRC_TGZ" ]; then
         if ! command -v gcc &>/dev/null || ! command -v make &>/dev/null; then
             ensure_toolchain || true
@@ -702,10 +705,10 @@ ensure_stress_ng() {
             if install_stress_ng_source "$SRC_TGZ"; then
                 return 0
             fi
-            log "$(m "[WARN] 源码编译 0.20.01 失败, 回退离线 RPM 0.15.00 ..." "[WARN] Source build 0.20.01 failed; falling back to offline RPM 0.15.00 ...")"
+            log "$(m "[WARN] 源码编译 0.21.04 失败, 回退离线 RPM 0.15.00 ..." "[WARN] Source build 0.21.04 failed; falling back to offline RPM 0.15.00 ...")"
         else
-            log "$(m "[WARN] gcc/make 仍不可用, 无法源码编译 0.20.01, 回退离线 RPM 0.15.00" "[WARN] gcc/make still unavailable; cannot build 0.20.01 from source; falling back to offline RPM 0.15.00")"
-            log "$(m "       手工编译: tar -xzf src/stress-ng-0.20.01.tar.gz && cd stress-ng-0.20.01 && make -j\$(nproc) && install -m 755 stress-ng /usr/bin/" "       Manual build: tar -xzf src/stress-ng-0.20.01.tar.gz && cd stress-ng-0.20.01 && make -j\\$(nproc) && install -m 755 stress-ng /usr/bin/")"
+            log "$(m "[WARN] gcc/make 仍不可用, 无法源码编译 0.21.04, 回退离线 RPM 0.15.00" "[WARN] gcc/make still unavailable; cannot build 0.21.04 from source; falling back to offline RPM 0.15.00")"
+            log "$(m "       手工编译: tar -xzf src/stress-ng-0.21.04.tar.gz && cd stress-ng-0.21.04 && make -j\$(nproc) && install -m 755 stress-ng /usr/bin/" "       Manual build: tar -xzf src/stress-ng-0.21.04.tar.gz && cd stress-ng-0.21.04 && make -j\\$(nproc) && install -m 755 stress-ng /usr/bin/")"
         fi
     else
         log "$(m "[提示] 未找到源码包 ${SRC_TGZ}, 无法源码编译, 走离线 RPM / 在线源" "[INFO] Source archive ${SRC_TGZ} not found; cannot build from source; using offline RPM / online repo")"
@@ -731,8 +734,8 @@ ensure_stress_ng() {
     # 5. 在线兜底 (RHEL 8 默认仓库无 stress-ng, 需 EPEL)
     if ! net_available; then
         log "$(m "[ERROR] stress-ng / stress 安装失败 (网络不可用, 在线兜底不可达)!" "[ERROR] stress-ng / stress install failed (network unavailable, online fallback unreachable)!")"
-        log "$(m "        离线处置: 确认 rpms/ 下有 gcc 工具链后用源码编译 0.20.01:" "        Offline fix: ensure gcc toolchain in rpms/, then build 0.20.01 from source:")"
-        log "          tar -xzf src/stress-ng-0.20.01.tar.gz && cd stress-ng-0.20.01 && make -j\$(nproc) && make install"
+        log "$(m "        离线处置: 确认 rpms/ 下有 gcc 工具链后用源码编译 0.21.04:" "        Offline fix: ensure gcc toolchain in rpms/, then build 0.21.04 from source:")"
+        log "          tar -xzf src/stress-ng-0.21.04.tar.gz && cd stress-ng-0.21.04 && make -j\$(nproc) && make install"
         exit 1
     fi
     log "$(m "安装 stress-ng ..." "Installing stress-ng ...")"
@@ -749,8 +752,8 @@ ensure_stress_ng() {
     fi
 
     log "$(m "[ERROR] stress-ng / stress 安装失败!" "[ERROR] stress-ng / stress installation failed!")"
-    log "$(m "        优先: 源码编译 0.20.01 (需 gcc/make):" "        Preferred: build 0.20.01 from source (needs gcc/make):")"
-    log "          tar -xzf src/stress-ng-0.20.01.tar.gz && cd stress-ng-0.20.01 && make -j\$(nproc) && make install"
+    log "$(m "        优先: 源码编译 0.21.04 (需 gcc/make):" "        Preferred: build 0.21.04 from source (needs gcc/make):")"
+    log "          tar -xzf src/stress-ng-0.21.04.tar.gz && cd stress-ng-0.21.04 && make -j\$(nproc) && make install"
     log "$(m "        备选: 有外网装 EPEL 后:" "        Alternative (with internet): after installing EPEL:")"
     log "          dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-8.noarch.rpm"
     log "          dnf install -y stress-ng"
@@ -761,7 +764,7 @@ install_deps() {
     log "$(m "==> 检查/安装依赖 (gcc, make, stress-ng, sysstat, lm_sensors, ipmitool, dmidecode)..." "==> Checking/installing dependencies (gcc, make, stress-ng, sysstat, lm_sensors, ipmitool, dmidecode)...")"
 
     # 离线优先: 同目录存在 rpms/ 离线包且依赖未满足时, 先离线安装
-    # 注意: gcc/make 是源码编译 stress-ng 0.20.01 的前置条件, 必须纳入检查
+    # 注意: gcc/make 是源码编译 stress-ng 0.21.04 的前置条件, 必须纳入检查
     local need_offline=0
     command -v gcc &>/dev/null || need_offline=1
     command -v make &>/dev/null || need_offline=1

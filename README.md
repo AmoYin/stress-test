@@ -1,7 +1,7 @@
 # 系统满负载压测工具链（脚本 + 离线软件包 融合版）
 
 > 适用：任意 x86_64 服务器 / RHEL 8.x / Rocky Linux 8.x / AlmaLinux 8
-> 打包日期：2026-09-04　|　最近更新：2026-10-20（v2.4 新增内存 ECC / EDAC 采集与判定）
+> 打包日期：2026-09-04　|　最近更新：2026-12-28（v3.2：install.sh 改为优先源码编译 stress-ng 0.21.04）
 
 ---
 
@@ -16,7 +16,7 @@ stress_test_full/
 ├── generate_report.py      # 报告生成（纯标准库，输出 HTML 图表报告）
 ├── rpms/                   # 30 个离线 RPM（编译工具链 + 全部依赖 + edac-util，内网可用；stress-ng 仅作兜底）
 ├── src/
-│   └── stress-ng-0.20.01.tar.gz   # 源码包（默认版本，安装时自动编译）
+│   └── stress-ng-0.21.04.tar.gz   # 源码包（默认版本，安装时自动编译）
 └── SHA256SUMS.txt          # 全部文件 SHA-256 校验清单
 ```
 
@@ -34,9 +34,9 @@ sudo bash run_all.sh          # 回车默认 24h，也可输入 12h / 30m / 2d �
 > 不要 `cd stress_test_full`，直接 `sudo bash run_all.sh` 即可 ——
 > 脚本用自身所在路径定位 `rpms/` 与 `src/`，与解包位置无关。
 
-`run_all.sh` 启动时**自动先安装依赖**，安装策略如下：
+`run_all.sh` 与 `install.sh` 启动时**自动先安装依赖**，stress-ng 安装策略一致（v3.2 起两个脚本统一）：
 
-1. **stress-ng 源码优先编译 0.20.01**：同目录存在 `src/stress-ng-0.20.01.tar.gz` → 用 `make -j$(nproc)` 多核编译安装；gcc/make 缺失时脚本先自动补装工具链（离线包优先），多核失败自动降级单核重试
+1. **stress-ng 源码优先编译 0.21.04**：同目录存在 `src/stress-ng-0.21.04.tar.gz` → 用 `make -j$(nproc)` 多核编译安装；gcc/make 缺失时脚本先自动补装工具链（离线包优先），多核失败自动降级单核重试
 2. **离线 RPM 兜底**：源码编译确实失败 → 回退 `rpms/` 里的 `stress-ng-0.15.00` RPM（其余依赖包仍离线安装）
 3. **GNU stress 兜底**：再不行用 `stress` 1.0.4 作为压测引擎
 4. **在线兜底**：离线包缺失或安装失败 → 自动尝试在线源（RHEL 8 会先装 EPEL）
@@ -51,7 +51,7 @@ sudo bash run_all.sh          # 回车默认 24h，也可输入 12h / 30m / 2d �
 > sudo OFFLINE_ONLY=1 bash run_all.sh 24 -d
 > ```
 
-### 独立一键安装（v3.0 新增）
+### 独立一键安装（v3.0 新增；v3.2 起 stress-ng 源码优先）
 
 若只需装依赖、不跑压测（例如现场先把 EDAC 工具链装好，用 `edac-util` 核对 CE/UE 基线），
 用独立的 `install.sh`：
@@ -59,9 +59,16 @@ sudo bash run_all.sh          # 回车默认 24h，也可输入 12h / 30m / 2d �
 ```bash
 sudo bash install.sh --check          # 先看各依赖状态, 不安装
 sudo bash install.sh --edac-only      # 只装 EDAC 工具链 (现场快速修复 edac-util 依赖)
-sudo bash install.sh                  # 全量离线安装 (交互确认)
+sudo bash install.sh                  # 全量离线安装 + 源码编译 stress-ng 0.21.04
 sudo bash install.sh --offline        # 纯内网, 跳过一切在线尝试
 ```
+
+> **v3.2 变更**：此前 `install.sh` 批量安装 rpms/ 时会直接装上 `stress-ng-0.15.00`；
+> 现将该 RPM 从批量事务中排除，改为**优先源码编译 `src/stress-ng-0.21.04.tar.gz`**，
+> 仅源码包缺失或编译失败时才回退 `stress-ng-0.15.00-1.el8.x86_64.rpm`。
+> 源码编译日志：`/var/log/stress_test/build_stress_ng.log`；可用 `STRESS_NG_SRC`、`MAKE_JOBS`、`FORCE_SOURCE=1` 控制。
+> 因源码编译直接覆盖 `/usr/bin/stress-ng`，`rpm -q stress-ng` 仍可能显示 0.15.00，
+> 判断实际版本请用 `stress-ng --version`（`install.sh --check` 也会打印运行版本）。
 
 > **EDAC 工具链依赖链**（EPEL8 自 0.18-18 起拆分，顺序不能乱）：
 > `sysfsutils`(提供 `libsysfs.so.2`) → `libedac`(提供 `libedac.so.1`) → `edac-util`(命令行) → `edac-utils`(元包)。
@@ -95,7 +102,7 @@ STRESS_LANG=zh bash run_all.sh       # 强制中文（终端须为 UTF-8 且含�
 
 ## 三、依赖包清单（rpms/ 内 30 个）
 
-### 编译工具链（源码编译 stress-ng 0.20.01 必需，14 个）
+### 编译工具链（源码编译 stress-ng 0.21.04 必需，14 个）
 
 | 包 | 作用 |
 |---|---|
@@ -114,7 +121,7 @@ STRESS_LANG=zh bash run_all.sh       # 强制中文（终端须为 UTF-8 且含�
 
 | 包 | 作用 | 是否必需 |
 |---|---|---|
-| `stress-ng-0.15.00` | 压测引擎（离线 RPM 兜底；默认用源码编译 0.20.01） | 二选一 |
+| `stress-ng-0.15.00` | 压测引擎（离线 RPM 兜底；默认用源码编译 0.21.04） | 二选一 |
 | `stress-1.0.4` | 压测引擎（最终回退） | 二选一 |
 | `Judy` | 提供 `libJudy.so.1`（Rocky 8 AppStream，`Judy-1.0.5-18.module+el8.4.0+427+adf35707`）。`stress-ng` 与 `judy-fk` 都 requires 它（**关键**，v3.1 补齐） | 必需 |
 | `judy-fk` | 提供 `libjudyfk.so.1`（其自身 requires `libJudy.so.1`；**不提供** `libJudy.so.1`） | 必需 |
@@ -281,24 +288,24 @@ sha256sum -c SHA256SUMS.txt   # 全部 OK 即文件完整
 
 ---
 
-## 八、默认且优先：源码编译 stress-ng 0.20.01
+## 八、默认且优先：源码编译 stress-ng 0.21.04
 
-`run_all.sh` 的 stress-ng 安装优先级（源码优先，逐级回退）：
+`run_all.sh` 与 `install.sh` 的 stress-ng 安装优先级一致（源码优先，逐级回退；v3.2 起 `install.sh` 也纳入该策略）：
 
 | 优先级 | 路径 | 触发条件 |
 |---|---|---|
-| 1 | **源码编译 0.20.01**（`make -j$(nproc)`） | 存在 `src/stress-ng-0.20.01.tar.gz`；gcc/make 缺失时脚本会先自动补装工具链 |
+| 1 | **源码编译 0.21.04**（`make -j$(nproc)`） | 存在 `src/stress-ng-0.21.04.tar.gz`；gcc/make 缺失时脚本会先自动补装工具链 |
 | 2 | 离线 RPM `stress-ng-0.15.00` | 源码编译失败，或工具链确实装不上 |
 | 3 | GNU `stress` 1.0.4 | 上述都不可用 |
 | 4 | 在线源 / EPEL | 有外网时兜底 |
 
-> 0.20.01 无 EL8 官方 rpm，只能源码编译，因此**源码路径即默认路径**；已装版本 ≥ 0.20 时跳过编译。
+> 0.21.04 无 EL8 官方 rpm，只能源码编译，因此**源码路径即默认路径**；已装版本 ≥ 0.21 时跳过编译。
 
 ### 编译细节
 
 - **多核加速**：`make -j$(nproc)`（256 核机器上约 1–2 分钟内完成）
-- **并发度可调**：`MAKE_JOBS=4 bash run_all.sh 24 -d`（小内存机器避免编译期 OOM）
-- **强制重编译**：`FORCE_SOURCE=1 bash run_all.sh 24 -d`（已装 ≥0.20 也重新编译）
+- **并发度可调**：`MAKE_JOBS=4 bash run_all.sh 24 -d` 或 `MAKE_JOBS=4 bash install.sh`（小内存机器避免编译期 OOM）
+- **强制重编译**：`FORCE_SOURCE=1 bash run_all.sh 24 -d` 或 `FORCE_SOURCE=1 bash install.sh`（已装 ≥0.21 也重新编译）
 - **失败自动降级**：`make -j$(nproc)` 失败 → 自动 `make clean && make -j1` 单核重试（排除并发 race / 编译期内存不足）
 - **日志落盘**：`/var/log/stress_test/build_stress_ng.log`；失败时终端打印尾部 25 行报错，源码目录保留供排查
 - **源码目录定位（v2.5 修复）**：解压到临时目录后按「含 `Makefile` 的顶层目录」识别源码根，
@@ -311,8 +318,8 @@ sha256sum -c SHA256SUMS.txt   # 全部 OK 即文件完整
 手动编译（可选）：
 
 ```bash
-tar -xzf src/stress-ng-0.20.01.tar.gz
-cd stress-ng-0.20.01 && make -j$(nproc) && make install
+tar -xzf src/stress-ng-0.21.04.tar.gz
+cd stress-ng-0.21.04 && make -j$(nproc) && make install
 ```
 
 > 核心压测（CPU/内存）编译仅需 gcc + make；缺失可选库会自动禁用对应 stressor，不影响 `--cpu` / `--vm`。
@@ -407,7 +414,7 @@ ls /sys/devices/system/edac/mc/mc0/        # 应出现 ce_count / ue_count / dim
 
 ### 9.5 源码包明明在，却装成了 RPM 0.15.00
 
-**现象**：`src/stress-ng-0.20.01.tar.gz` 存在、`gcc`/`make` 也在，但日志里出现
+**现象**：`src/stress-ng-0.21.04.tar.gz` 存在、`gcc`/`make` 也在，但日志里出现
 `[WARN] stress-ng 编译失败` 后紧接着 `已安装 stress-ng 0.15.00 (离线 RPM 回退)`；
 `build_stress_ng.log` 内容只有一行 `### ... make -jN (源码: /tmp/stress-ng-build.xxxx)`，
 报错是 `make: *** No targets specified and no makefile found.  Stop.`
@@ -425,9 +432,9 @@ ls /sys/devices/system/edac/mc/mc0/        # 应出现 ce_count / ue_count / dim
 
 ```bash
 grep -n "源码目录\|构建步骤" /var/log/stress_test/build_stress_ng.log
-stress-ng --version                     # 期望 0.20.01；若为 0.15.00 说明走的 RPM 回退
+stress-ng --version                     # 期望 0.21.04；若为 0.15.00 说明走的 RPM 回退
 ls -d /tmp/stress-ng-build.* 2>/dev/null # v2.3 遗留的失败构建目录
-rpm -q stress-ng                        # 若装着 0.15.00 且 /usr/bin/stress-ng 是 0.20.01, 属正常覆盖
+rpm -q stress-ng                        # 若装着 0.15.00 且 /usr/bin/stress-ng 是 0.21.04, 属正常覆盖
 ```
 
 强制走源码重编译：
@@ -562,6 +569,7 @@ CSV 元数据同时写入 `# edac_available: 0/1` 与 `# edac_mc_count`，
 | v2.9 | 2026-12-02 | **补齐 edac-util 缺失的底层库 `libedac`**：EPEL8 自 0.18-18 起把 edac-utils 拆包，`edac-util` 依赖 `libedac.so.1`（由 `libedac-0.18-27` 提供，再依赖 `sysfsutils` 的 `libsysfs.so.2`）。v2.8 漏带该库导致现场 `rpm -ivh` 报 `libedac.so.1()(64bit) is needed by`。现补齐 `libedac-0.18-27.el8.x86_64.rpm`（29 个），依赖链 sysfsutils → libedac → edac-util → edac-utils 闭环 |
 | v3.0 | 2026-12-21 | **新增独立一键安装脚本 `install.sh`**（只装依赖不跑压测，支持 `--check`/`--edac-only`/`--offline`，EDAC 链按依赖顺序强装并自动 `edac-util -s` 验证）；**修复脚本交互提示中文乱码**：`run_all.sh`/`install.sh` 开头自动把 `C`/`POSIX` locale 自愈到 `C.UTF-8`，已设 UTF-8 则不覆盖。独立脚本便于现场在压测前单独核对 ECC 基线 |
 | v3.1 | 2026-12-23 | **修 `libJudy.so.1` 缺失**：离线包补 `Judy-1.0.5-18.module+el8.4.0+427+adf35707.x86_64.rpm`（30 个 RPM）。此前误以为 `judy-fk` 能提供 `libJudy.so.1`，实际 `judy-fk` 只给 `libjudyfk.so.1` 且自己也依赖 `libJudy.so.1` → v3.0 现场 `stress-ng` 启动报 `error while loading shared libraries: libJudy.so.1`。**v3.1 重做中文乱码修复**：v3.0 的 locale 自愈实测无效（`echo` 的 UTF-8 字节由终端解码，改 LANG 无用）；改为终端能力自适应——`TERM=linux/dumb` 或 `locale charmap` 非 UTF-8 时自动切换英文（ASCII）提示，`STRESS_LANG=auto|zh|en` 可强制。改造 `run_all.sh`、`install.sh`、`stress_test.sh` 全部输出文案（`m "中文" "English"`） |
+| v3.2 | 2026-12-28 | **install.sh 改为优先源码安装 stress-ng 0.21.04**：此前 `install.sh` 把 `rpms/stress-ng-0.15.00` 一并批量安装，导致默认装成 0.15；现排除该 RPM 参与批量事务，改为优先源码编译 `src/stress-ng-0.21.04.tar.gz`（`make -jN` 失败自动单核重试，gcc/make 从离线包自动补齐，编译日志 `/var/log/stress_test/build_stress_ng.log`），仅源码缺失或编译失败才回退 0.15.00 RPM。同步把离线源码包由 0.20.01 升级为 0.21.04（0.21 系列最终版），`run_all.sh` 的源码编译与跳过门槛同步改为 0.21.04 / ≥0.21；`install.sh --check` 增加实际运行版本输出（避免 rpm 库显示 0.15 误判） |
 
 ### v3.0 新增：install.sh 一键安装脚本
 
