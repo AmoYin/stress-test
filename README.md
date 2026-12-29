@@ -1,7 +1,7 @@
 # 系统满负载压测工具链（脚本 + 离线软件包 融合版）
 
 > 适用：任意 x86_64 服务器 / RHEL 8.x / Rocky Linux 8.x / AlmaLinux 8
-> 打包日期：2026-09-04　|　最近更新：2026-12-29（v3.3：免手写 sudo 自动提权 + 默认纯本地安装，网络仅显式兜底）
+> 打包日期：2026-09-04　|　最近更新：2026-12-29（v3.4：rpms/ 补齐 stress-ng 0.21.04 完整功能构建依赖，162 个 RPM 离线闭环）
 
 ---
 
@@ -14,7 +14,7 @@ stress_test_full/
 ├── stress_test.sh          # 压测核心（stress-ng 优先，自动回退 GNU stress）
 ├── monitor.sh              # 监控（每 10s 采集 CPU/内存/温度/功耗/ECC 计数 → CSV）
 ├── generate_report.py      # 报告生成（纯标准库，输出 HTML 图表报告）
-├── rpms/                   # 30 个离线 RPM（编译工具链 + 全部依赖 + edac-util，内网可用；stress-ng 仅作兜底）
+├── rpms/                   # 162 个离线 RPM（stress-ng 0.21.04 完整构建依赖 + 压测/监控/EDAC，内网闭环；stress-ng 0.15 仅作兜底）
 ├── src/
 │   └── stress-ng-0.21.04.tar.gz   # 源码包（默认版本，安装时自动编译）
 └── SHA256SUMS.txt          # 全部文件 SHA-256 校验清单
@@ -45,6 +45,14 @@ bash run_all.sh               # 直接运行即可, 非 root 自动 sudo 提权
 2. **离线 RPM 兜底**：源码编译确实失败 → 回退 `rpms/` 里的 `stress-ng-0.15.00` RPM（其余依赖包仍离线安装）
 3. **GNU stress 兜底**：再不行用 `stress` 1.0.4 作为压测引擎
 4. **在线兜底（默认关闭）**：仅显式 `--online` / `ALLOW_ONLINE=1` 且本地包装完仍缺依赖时才联网（RHEL 8 会先装 EPEL）
+
+> **v3.4 起 `rpms/` 已是「完整功能构建」依赖集**（162 个 RPM）：除 gcc/gcc-c++/make/binutils 工具链外，
+> 还带齐 stress-ng `make` 全部可选库里能装的头文件与链接库（`-devel` 包）：`Judy-devel`、`libaio-devel`、
+> `lksctp-tools-devel`、`eigen3-devel`、`mpfr-devel`、`gmp-devel`、`zlib-devel`、`xz-devel`、`xxhash-devel`、
+> `libmd-devel`、`libacl-devel`、`libcap-devel`、`keyutils-libs-devel`、`kmod-devel`、`libnl3-devel`、
+> `libbsd-devel`、`libjpeg-turbo-devel`、`libgbm-devel`、`libglvnd-devel`、`libglvnd-core-devel`、
+> `libX11-devel`、`libXau-devel`、`libxcb-devel`、`xorg-x11-proto-devel`。源码编译不再被静默裁剪功能，
+> 详见「八、源码编译」。
 
 > **v3.3 起默认纯本地，不再"先联网再卡住"**：本地 `rpms/` 存在时，dnf/yum 一律带
 > `--disablerepo='*'` 纯本地事务安装（不探测网络、不刷元数据、不访问任何在线源），失败则多轮 rpm 逐个装；
@@ -108,43 +116,76 @@ STRESS_LANG=zh bash run_all.sh       # 强制中文（终端须为 UTF-8 且含�
 
 ---
 
-## 三、依赖包清单（rpms/ 内 30 个）
+## 三、依赖包清单（rpms/ 内 162 个，v3.4 完整功能构建）
 
-### 编译工具链（源码编译 stress-ng 0.21.04 必需，14 个）
+> 162 个 RPM 来自 Rocky Linux 8.10（BaseOS / AppStream / PowerTools）+ EPEL8，全部为 x86_64/noarch，
+> 已按 RPM 元数据做过完整依赖闭包，包内除系统基础包（bash/coreutils/systemd/pam/dbus/expat/libselinux 等
+> 目标机自带）外**无未满足依赖**。分组：编译工具链 25 + stress-ng 完整构建依赖 64 + 压测引擎与监控 8
+> + EDAC 7 + 安装期闭环 58。
+
+### 3.1 编译工具链（25 个；gcc 8.5.0-31 / glibc 2.28-251.el8_10.55.1 配套版本）
 
 | 包 | 作用 |
 |---|---|
-| `gcc-8.5.0` + `cpp-8.5.0` | C 编译器 + 预处理器 |
-| `make-4.2.1` | 构建工具 |
+| `gcc-8.5.0-31` + `gcc-c++-8.5.0-31` + `cpp-8.5.0-31` | C/C++ 编译器 + 预处理器 |
+| `libstdc++-8.5.0-31` + `libstdc++-devel-8.5.0-31` | C++ 运行库 + 头文件（gcc-c++ 需要） |
+| `libgcc-8.5.0-31` + `libgomp-8.5.0-31` + `libatomic-8.5.0-31` | gcc 运行库 / OpenMP / 原子操作 |
 | `binutils-2.30` | 汇编器 / 链接器 |
-| `libgcc-8.5.0` + `libgomp-8.5.0` | gcc 运行库 |
-| `libmpc` + `mpfr` + `gmp` + `isl` | gcc 编译数学库依赖 |
+| `make-4.2.1` | 构建工具 |
 | `glibc-devel` + `glibc-headers` | C 头文件 + 链接脚本（编译必需） |
-| `kernel-headers` | 内核头文件（编译必需） |
-| `libxcrypt-devel` | glibc-devel 依赖 |
+| `glibc-2.28-251.el8_10.55.1` + `glibc-common` + `glibc-minimal-langpack` | 与 devel 头文件**精确同版本**的 glibc 主包（v3.4 起随包提供，离线升级到一致版本，不再 `--nodeps` 硬装） |
+| `kernel-headers` | 内核头文件（编译必需，与 glibc .55.1 配套） |
+| `libxcrypt` + `libxcrypt-devel` | 口令加密库 + 开发头（glibc-devel 依赖，同版本配套） |
+| `gmp` + `gmp-devel` + `gmp-c++` + `mpfr` + `mpfr-devel` + `libmpc` + `isl` | gcc 编译数学库及其开发头 |
 
-> 开发头文件包（glibc-devel / glibc-headers / libxcrypt-devel）精确依赖同版本 glibc 主包；脚本用 `--nodeps` 兜底安装（编译用头文件在 glibc 2.28 各小版本间 ABI 兼容），**不会升级系统 glibc 主包**。
+> v3.4 起把工具链整体对齐到仓库最新配套版本（gcc 8.5.0-31 / glibc 2.28-251.el8_10.55.1 /
+> kernel-headers 4.18.0-553.201.1 / sysstat 11.7.3-13），`glibc-devel` 的 `glibc = 2.28-251.el8_10.55.1`
+> 等精确依赖在离线包内即可满足。
 
-### 压测引擎与监控（11 个）
+### 3.2 stress-ng 0.21.04 完整功能构建依赖（64 个：`-devel` 头文件/链接库 + 对应运行库）
+
+| 能力 | 包（`-devel` 为编译所需头文件/`.so` 链接） |
+|---|---|
+| 稀疏矩阵 / 排序 | `Judy` + `Judy-devel`（提供 `libJudy.so.1`、`Judy.h`） |
+| 异步 IO | `libaio` + `libaio-devel` |
+| SCTP | `lksctp-tools` + `lksctp-tools-devel` |
+| C++ stressor | `gcc-c++` + `eigen3-devel`（`Eigen/Core`） |
+| 数学（factor/prime） | `mpfr` + `mpfr-devel`、`gmp` + `gmp-devel` |
+| 压缩 / 哈希 | `zlib` + `zlib-devel`、`xz-libs` + `xz-devel` + `xz`、`xxhash-libs` + `xxhash-devel` |
+| 校验 / digests | `libmd` + `libmd-devel` |
+| ACL / 属主 | `libacl` + `libacl-devel`、`libattr` + `libattr-devel` |
+| capability | `libcap` + `libcap-devel` |
+| keyctl | `keyutils-libs` + `keyutils-libs-devel` |
+| 内核模块 | `kmod` + `kmod-libs` + `kmod-devel` |
+| netlink | `libnl3` + `libnl3-cli` + `libnl3-devel` |
+| BSD 排序 / 字符串 | `libbsd` + `libbsd-devel` + `libffi` |
+| JPEG | `libjpeg-turbo` + `libjpeg-turbo-devel` |
+| GPU / EGL / GLES | `mesa-libgbm` + `mesa-libgbm-devel` + `mesa-libGL` + `mesa-libEGL` + `mesa-libglapi`、`libglvnd` + `libglvnd-{egl,gles,glx,opengl}` + `libglvnd-devel` + `libglvnd-core-devel`、`libdrm` + `libpciaccess` + `libwayland-client` + `libwayland-server` + `libxshmfence` |
+| X11 / xcb | `libX11` + `libX11-common` + `libX11-devel` + `libX11-xcb` + `libXau` + `libXau-devel` + `libxcb` + `libxcb-devel` + `xorg-x11-proto-devel` + `libXext` + `libXfixes` + `libXxf86vm` |
+
+> 编译前会以 `pkg-config`/头文件探测决定启用的 stressor；`sys/capability.h`（`glibc` 系带）、
+> `sys/xattr.h`（`glibc-headers` 带）、`linux/seccomp.h`（`kernel-headers` 带）因此也已就绪。
+> `libapparmor-devel`、`libipsec-mb` 为 RHEL 8 仓库不提供，属预期不启用项。
+
+### 3.3 压测引擎与监控（8 个）
 
 | 包 | 作用 | 是否必需 |
 |---|---|---|
 | `stress-ng-0.15.00` | 压测引擎（离线 RPM 兜底；默认用源码编译 0.21.04） | 二选一 |
 | `stress-1.0.4` | 压测引擎（最终回退） | 二选一 |
-| `Judy` | 提供 `libJudy.so.1`（Rocky 8 AppStream，`Judy-1.0.5-18.module+el8.4.0+427+adf35707`）。`stress-ng` 与 `judy-fk` 都 requires 它（**关键**，v3.1 补齐） | 必需 |
 | `judy-fk` | 提供 `libjudyfk.so.1`（其自身 requires `libJudy.so.1`；**不提供** `libJudy.so.1`） | 必需 |
-| `libaio` | stress-ng 依赖 | 必需 |
-| `libatomic` | stress-ng 依赖 | 必需 |
-| `lksctp-tools` | stress-ng 依赖 | 必需 |
 | `sysstat` | mpstat/sar 监控 | 可选 |
 | `lm_sensors` + `lm_sensors-libs` | 温度监控 | 可选 |
 | `ipmitool` | 功耗/温度（BMC） | 可选 |
 | `dmidecode` | 序列号读取 / lm_sensors 依赖 | 可选 |
-| `edac-utils` + `edac-util` + `libedac` + `sysfsutils` | `edac-util -s/-v` 快速核对 EDAC CE/UE（与 monitor.sh 的 sysfs 直读交叉验证） | 可选 |
 
-> `generate_report.py` 纯标准库，无三方依赖；`top/free/nproc/awk` 系统自带。
->
-> edac-util 依赖链（EPEL8 0.18 起拆分）：`sysfsutils`（提供 `libsysfs.so.2`）→ `libedac`（提供 `libedac.so.1`）→ `edac-util`（命令行）→ `edac-utils`（元包）。**v2.8 曾漏带 `libedac`，导致 `rpm -ivh` 报 `libedac.so.1()(64bit) is needed by`；v2.9 已补齐。**
+### 3.4 EDAC 工具链（7 个）
+
+| 包 | 作用 |
+|---|---|
+| `edac-utils` + `edac-util` + `edac-ctl` + `libedac` + `sysfsutils` + `libsysfs` + `hwdata` | `edac-util -s/-v` 快速核对 EDAC CE/UE（与 monitor.sh 的 sysfs 直读交叉验证） |
+
+> edac-util 依赖链（EPEL8 0.18 起拆分）：`sysfsutils`（提供 `libsysfs.so.2`）→ `libedac`（提供 `libedac.so.1`）→ `edac-util`（命令行）→ `edac-utils`（元包，要求 `edac-ctl`）。**v2.8 曾漏带 `libedac`，导致 `rpm -ivh` 报 `libedac.so.1()(64bit) is needed by`；v2.9 已补齐。v3.4 补 `edac-ctl`（及 `hwdata`/`kmod`/perl 依赖），`edac-utils` 的依赖终于闭环、无需 `--nodeps`。**
 >
 > edac-util 用法（v2.8 起随离线包提供，来源 EPEL8 0.18-27）：
 >
@@ -152,6 +193,19 @@ STRESS_LANG=zh bash run_all.sh       # 强制中文（终端须为 UTF-8 且含�
 > edac-util -s          # 无输出 + 退出码 0 = EDAC 就绪且无错误; "No memory controller data found" = 驱动未加载
 > edac-util -v          # 逐 mc/dimm 列出 ce/ue 计数, 与报告的 ECC 错误定位卡相互印证
 > ```
+
+### 3.5 安装期闭环依赖（58 个：RPM scriptlet / Requires 所需，最小化系统常缺）
+
+| 组件 | 包 | 备注 |
+|---|---|---|
+| `pkg-config` | `pkgconf` + `pkgconf-pkg-config` + `pkgconf-m4` + `libpkgconf` | `libxcrypt-devel` 及全部 `-devel` 包需要 `/usr/bin/pkg-config` |
+| `info` | `info` + `readline` + `ncurses` | `gcc`/`binutils`/`make`/`glibc-devel` 等 scriptlet 需要 `/sbin/install-info` |
+| `perl` | `perl-interpreter` + `perl-libs` + `perl-macros` + 30 余个 `perl-*` | `lm_sensors` scriptlet、`edac-ctl` 需要；随依赖闭包带入 |
+| `openssl` | `openssl` + `openssl-libs` + `crypto-policies` + `ca-certificates` + `p11-kit*` + `libtasn1` | `ipmitool` 需要 `libcrypto.so.1.1` |
+| 其它 | `gdbm-libs`、`groff-base`、`findutils` | perl / perldoc / sysstat 依赖 |
+
+> `generate_report.py` 纯标准库，无三方依赖；`top/free/nproc/awk` 系统自带。
+> 系统基础包（bash/coreutils/systemd/pam/dbus/expat/libselinux/glibc 的 soname 等）假定目标机自带，**不打包**。
 
 ---
 
@@ -330,7 +384,32 @@ tar -xzf src/stress-ng-0.21.04.tar.gz
 cd stress-ng-0.21.04 && make -j$(nproc) && make install
 ```
 
-> 核心压测（CPU/内存）编译仅需 gcc + make；缺失可选库会自动禁用对应 stressor，不影响 `--cpu` / `--vm`。
+### 完整功能构建依赖（v3.4）
+
+`rpms/` 内已备齐 stress-ng 0.21.04 `Makefile.config` 全部可探测库的头文件与 `.so` 链接
+（`-devel` 包及其运行库），`make` 编译后 **不会再有 stressor 因缺依赖被静默裁剪**：
+
+| 探测宏（`Makefile.config`） | 需要头文件 / 库 | 包内提供 |
+|---|---|---|
+| `HAVE_LIB_JUDY` | `Judy.h`, `libJudy.so` | `Judy` + `Judy-devel` |
+| `HAVE_LIB_AIO` | `libaio.h`, `libaio.so` | `libaio` + `libaio-devel` |
+| `HAVE_LIB_SCTP` | `netinet/sctp.h`, `libsctp.so` | `lksctp-tools` + `lksctp-tools-devel` |
+| `HAVE_EIGEN` + C++ | `Eigen/Core`, `g++` | `eigen3-devel` + `gcc-c++` + `libstdc++-devel` |
+| `HAVE_LIB_MPFR` / `HAVE_LIB_GMP` | `mpfr.h`, `gmp.h` | `mpfr-devel` + `gmp-devel` |
+| `HAVE_LIB_Z` / `HAVE_LIB_LZMA` / `HAVE_LIB_XXHASH` | `zlib.h`, `lzma.h`, `xxhash.h` | `zlib-devel` / `xz-devel` / `xxhash-devel` |
+| `HAVE_LIB_MD` | `md5.h` 等 | `libmd-devel` |
+| `HAVE_SYS_ACL_H` / `HAVE_ATTR_XATTR_H` | `sys/acl.h`, `sys/xattr.h` | `libacl-devel`（+`libattr-devel`）、`glibc-headers` |
+| `HAVE_SYS_CAPABILITY_H` | `sys/capability.h` | `libcap-devel` |
+| `HAVE_KEYUTILS_H` | `keyutils.h` | `keyutils-libs-devel` |
+| `HAVE_LIB_KMOD` | `libkmod.h` | `kmod-devel` |
+| `HAVE_LIB_NL` | `netlink/netlink.h` | `libnl3-devel` |
+| `HAVE_LIB_BSD` | `bsd/stdlib.h` 等 | `libbsd-devel` |
+| `HAVE_LIB_JPEG` | `jpeglib.h` | `libjpeg-turbo-devel` |
+| `HAVE_LIB_GBM` / `EGL` / `GLES2` / `GLVND` | `gbm.h`, `EGL/egl.h`, `GLES2/gl2.h`, `GL/gl.h` | `mesa-libgbm-devel`, `libglvnd-devel`（+`mesa-libGL/EGL`, `libglvnd-*`, `libX11-devel`, `libxcb-devel`, `xorg-x11-proto-devel` 等） |
+
+> 仍不可用的只有 RHEL 8 仓库不提供的项：`libapparmor-devel`（Debian/SUSE 专属）、`libipsec-mb`，
+> 对应 stressor 本就不存在于 EL8，属预期。`linux/seccomp.h` 来自 `kernel-headers`，`sys/xattr.h` 来自 `glibc-headers`，
+> 均已随工具链带入。
 
 ---
 
@@ -391,12 +470,13 @@ gcc --version
 **根因**：`libJudy.so.1` 由 **`Judy`** 包（Rocky/RHEL 8 AppStream）提供；
 离线包里的 `judy-fk` 只提供 `libjudyfk.so.1`，且它自己与 `stress-ng` 都 requires
 `libJudy.so.1`。**v3.0 及以前离线包漏带 `Judy`**，用 `--nodeps` 装上的 stress-ng
-运行时会直接起不来。v3.1 已加入 `Judy-1.0.5-18.module+el8.4.0+427+adf35707.x86_64.rpm`。
+运行时会直接起不来。v3.1 已加入 `Judy` 包；v3.4 起随 AppStream 最新 module 版
+`Judy-1.0.5-18.module+el8.10.0+40062+b4bfe4b1.x86_64.rpm`（与 `Judy-devel` 配套）。
 
-**处理**（现场临时修复）：
+**处理**（现场临时修复；v3.4 包内文件名如下，旧包用 el8.4.0 的对应文件）：
 
 ```bash
-rpm -ivh rpms/Judy-1.0.5-18.module+el8.4.0+427+adf35707.x86_64.rpm
+rpm -Uvh rpms/Judy-1.0.5-18.module+el8.10.0+40062+b4bfe4b1.x86_64.rpm
 ldconfig
 stress-ng --version     # 应能正常输出版本号
 ```
@@ -578,6 +658,8 @@ CSV 元数据同时写入 `# edac_available: 0/1` 与 `# edac_mc_count`，
 | v3.0 | 2026-12-21 | **新增独立一键安装脚本 `install.sh`**（只装依赖不跑压测，支持 `--check`/`--edac-only`/`--offline`，EDAC 链按依赖顺序强装并自动 `edac-util -s` 验证）；**修复脚本交互提示中文乱码**：`run_all.sh`/`install.sh` 开头自动把 `C`/`POSIX` locale 自愈到 `C.UTF-8`，已设 UTF-8 则不覆盖。独立脚本便于现场在压测前单独核对 ECC 基线 |
 | v3.1 | 2026-12-23 | **修 `libJudy.so.1` 缺失**：离线包补 `Judy-1.0.5-18.module+el8.4.0+427+adf35707.x86_64.rpm`（30 个 RPM）。此前误以为 `judy-fk` 能提供 `libJudy.so.1`，实际 `judy-fk` 只给 `libjudyfk.so.1` 且自己也依赖 `libJudy.so.1` → v3.0 现场 `stress-ng` 启动报 `error while loading shared libraries: libJudy.so.1`。**v3.1 重做中文乱码修复**：v3.0 的 locale 自愈实测无效（`echo` 的 UTF-8 字节由终端解码，改 LANG 无用）；改为终端能力自适应——`TERM=linux/dumb` 或 `locale charmap` 非 UTF-8 时自动切换英文（ASCII）提示，`STRESS_LANG=auto|zh|en` 可强制。改造 `run_all.sh`、`install.sh`、`stress_test.sh` 全部输出文案（`m "中文" "English"`） |
 | v3.2 | 2026-12-28 | **install.sh 改为优先源码安装 stress-ng 0.21.04**：此前 `install.sh` 把 `rpms/stress-ng-0.15.00` 一并批量安装，导致默认装成 0.15；现排除该 RPM 参与批量事务，改为优先源码编译 `src/stress-ng-0.21.04.tar.gz`（`make -jN` 失败自动单核重试，gcc/make 从离线包自动补齐，编译日志 `/var/log/stress_test/build_stress_ng.log`），仅源码缺失或编译失败才回退 0.15.00 RPM。同步把离线源码包由 0.20.01 升级为 0.21.04（0.21 系列最终版），`run_all.sh` 的源码编译与跳过门槛同步改为 0.21.04 / ≥0.21；`install.sh --check` 增加实际运行版本输出（避免 rpm 库显示 0.15 误判） |
+| v3.3 | 2026-12-29 | **交互提权**：`run_all.sh`/`install.sh` 不再要求手写 `sudo`——直接 `bash run_all.sh` / `bash install.sh`，非 root 时自动 `sudo` 重新执行自身（原参数与常用环境变量一并传递），无 sudo 才提示切 root；`--check`/`-h` 不提权。**安装逻辑改为本地纯离线优先**：dnf/yum 批量一律 `--disablerepo='*'` 纯本地事务（不探测网络、不刷元数据），失败回退 rpm 逐个；网络仅显式 `--online` / `ALLOW_ONLINE=1` 且本地装完仍缺依赖时才兜底；`stress-ng` 0.15 RPM 回退改为先本地 `rpm -Uvh`；默认模式缺依赖时仅汇总提示不联网。 |
+| v3.4 | 2026-12-29 | **rpms/ 补齐 stress-ng 0.21.04「完整功能构建」依赖（30 → 162 个 RPM）**：按 Rocky 8.10 BaseOS/AppStream/PowerTools + EPEL8 的 repodata 做 RPM 依赖闭包求解，新增 gcc-c++/eigen3-devel，`Judy-devel`/`libaio-devel`/`lksctp-tools-devel`/`mpfr-devel`/`gmp-devel`/`zlib-devel`/`xz-devel`/`xxhash-devel`/`libmd-devel`/`libacl-devel`/`libcap-devel`/`keyutils-libs-devel`/`kmod-devel`/`libnl3-devel`/`libbsd-devel`/`libjpeg-turbo-devel`/`libgbm-devel`/`libglvnd-devel`/`libglvnd-core-devel`/`libX11-devel`/`libXau-devel`/`libxcb-devel`/`xorg-x11-proto-devel` 及全部运行库依赖；工具链对齐到配套最新版（gcc/cpp/libgcc/libgomp/libatomic/libstdc++ 8.5.0-31、glibc/glibc-common/glibc-devel/glibc-headers/glibc-minimal-langpack 2.28-251.el8_10.55.1、kernel-headers 4.18.0-553.201.1、Judy el8.10.0 module、sysstat 11.7.3-13）；补 `edac-ctl`/`hwdata`/`pkgconf-pkg-config`/`info`/`readline`/`perl-interpreter` 等安装期闭环依赖（`edac-utils` 依赖闭环不再需 `--nodeps`）。RPM 头复核：包内 0 个未满足依赖（系统基础包除外）、冲突声明均带版本条件不触发；`install.sh` 不再拆分 dev 头文件包、与 glibc 同事务安装，`--check` 增补 g++/pkg-config/perl 检测 |
 | v3.3 | 2026-12-29 | **交互提权**：`run_all.sh`/`install.sh` 不再要求手写 `sudo`——直接 `bash run_all.sh` / `bash install.sh`，非 root 时自动 `sudo` 重新执行自身（原参数与常用环境变量一并传递），无 sudo 才提示切 root；`--check`/`-h` 不提权。**安装逻辑改为本地纯离线优先**：dnf/yum 批量一律 `--disablerepo='*'` 纯本地事务（不探测网络、不刷元数据），失败回退 rpm 逐个；网络仅显式 `--online` / `ALLOW_ONLINE=1` 且本地装完仍缺依赖时才兜底；`stress-ng` 0.15 RPM 回退改为先本地 `rpm -Uvh`；默认模式缺依赖时仅汇总提示不联网。 |
 
 ### install.sh 选项（v3.0 新增，v3.3 更新）

@@ -11,9 +11,10 @@
 # 适用: 任意 x86_64 服务器 / RHEL 8.x (非 root 自动 sudo 提权)
 # 压测规模 (CPU 核心数/内存总量) 全部运行时动态获取
 #
-# 依赖安装策略 (v3.3 起: 本地包优先、全程纯本地; 网络仅作显式兜底):
+# 依赖安装策略 (v3.4 起: 本地包优先、全程纯本地; 网络仅作显式兜底):
 #   1) 同目录存在 rpms/ 离线包时, 纯本地安装 (--disablerepo='*', 不探测网络、不刷元数据)
-#      安装 gcc/make/sysstat/lm_sensors/ipmitool/dmidecode 等全部依赖
+#      安装 gcc/gcc-c++/make/sysstat/lm_sensors/ipmitool/dmidecode 及 stress-ng 完整
+#      构建依赖 (-devel 头文件/库, 162 个 RPM 闭环) 等全部依赖
 #   2) 默认不联网; 仅 --online / ALLOW_ONLINE=1 且本地装完仍缺依赖时, 才联网兜底
 #
 # stress-ng 安装策略 (源码优先):
@@ -701,9 +702,12 @@ ensure_toolchain() {
     if [ -d "${SCRIPT_DIR}/rpms" ]; then
         # 离线: gcc 依赖链 (libgcc/libgomp 须与 gcc 同版本, 用 -Uvh 升级)
         local f
-        for f in "${SCRIPT_DIR}"/rpms/libgcc-*.rpm "${SCRIPT_DIR}"/rpms/libgomp-*.rpm \
-                 "${SCRIPT_DIR}"/rpms/cpp-*.rpm "${SCRIPT_DIR}"/rpms/gcc-*.rpm \
-                 "${SCRIPT_DIR}"/rpms/make-*.rpm; do
+        for f in "${SCRIPT_DIR}"/rpms/libgcc-*.rpm "${SCRIPT_DIR}"/rpms/libgomp-*.rpm "${SCRIPT_DIR}"/rpms/libatomic-*.rpm \
+                 "${SCRIPT_DIR}"/rpms/cpp-*.rpm "${SCRIPT_DIR}"/rpms/gcc-*.rpm "${SCRIPT_DIR}"/rpms/binutils-*.rpm \
+                 "${SCRIPT_DIR}"/rpms/glibc-devel-*.rpm "${SCRIPT_DIR}"/rpms/glibc-headers-*.rpm \
+                 "${SCRIPT_DIR}"/rpms/kernel-headers-*.rpm "${SCRIPT_DIR}"/rpms/libxcrypt-devel-*.rpm \
+                 "${SCRIPT_DIR}"/rpms/gmp-*.rpm "${SCRIPT_DIR}"/rpms/mpfr-*.rpm "${SCRIPT_DIR}"/rpms/libmpc-*.rpm \
+                 "${SCRIPT_DIR}"/rpms/isl-*.rpm "${SCRIPT_DIR}"/rpms/make-*.rpm; do
             [ -f "$f" ] || continue
             rpm -Uvh --replacepkgs --replacefiles "$f" >>"${LOG_DIR}/pkg_offline_install.log" 2>&1 || true
         done

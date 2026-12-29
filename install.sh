@@ -23,7 +23,7 @@
 #   FORCE_SOURCE=1      已装 >= 0.21 仍强制重新源码编译
 #   LC_ALL=C.UTF-8      v3.0 起脚本自动修正 C/POSIX locale, 一般无需手动设
 #
-# 依赖安装策略 (v3.3 起: 本地包优先、全程纯本地; 网络仅作显式兜底):
+# 依赖安装策略 (v3.4 起: 本地包优先、全程纯本地; 网络仅作显式兜底):
 #   1) dnf/yum 纯本地事务 (--disablerepo='*') 安装 rpms/ 全部包, 不探测网络、不刷元数据
 #      (不含 stress-ng 0.15 RPM, 自动解析依赖顺序)
 #   2) 失败回退 rpm 逐个安装, 多轮循环处理依赖顺序
@@ -32,6 +32,14 @@
 #   4) stress-ng 优先源码编译 src/stress-ng-0.21.04.tar.gz (make -jN, 失败单核重试);
 #      仅当源码包缺失或编译失败时才回退 rpms/stress-ng-0.15.00-1.el8.x86_64.rpm
 #   5) 网络仅当显式 --online / ALLOW_ONLINE=1 且本地没装全时才作为兜底尝试
+#
+# v3.4: rpms/ 补齐 stress-ng 0.21.04 "完整功能构建" 全部依赖:
+#       gcc-c++ + eigen3-devel; Judy/libaio/lksctp/mpfr/gmp/zlib/xz/xxhash/libmd/
+#       libacl/libcap/keyutils/kmod/libnl3/libbsd/libjpeg-turbo/libgbm/libglvnd/
+#       libX11/libxcb 等全部 -devel 头文件与链接库; 并补齐 gcc 8.5.0-31/glibc
+#       2.28-251.el8_10.55.1/gcc-c++/libstdc++-devel 等工具链配套版本, 以及
+#       edac-ctl/pkgconf-pkg-config/perl-interpreter/info 等安装期闭环依赖。
+#       离线包共 162 个 RPM, 互相依赖闭环, 安装不再需要联网。
 #
 # 适用: RHEL 8.x / Rocky 8.x (x86_64); 非 root 自动 sudo 提权
 #=============================================================================
@@ -205,6 +213,7 @@ usage() {
 
 说明: 本地 rpms/ 优先纯本地安装, 不探测网络、不刷元数据;
       仅 --online / ALLOW_ONLINE=1 时网络才作为兜底。
+      rpms/ 已含 stress-ng 0.21.04 完整构建依赖 (gcc-c++/eigen3 与全部 -devel 头文件库).
       stress-ng 优先源码编译 src/stress-ng-0.21.04.tar.gz;
       源码缺失或编译失败时回退 rpms/stress-ng-0.15.00-1.el8.x86_64.rpm。
 
@@ -240,6 +249,7 @@ Options:
 
 Note: local rpms/ are installed purely offline (no network probe, no metadata refresh).
       Network is used as fallback only with --online / ALLOW_ONLINE=1.
+      rpms/ ships the full build deps for stress-ng 0.21.04 (gcc-c++/eigen3 + all -devel).
       stress-ng is built from src/stress-ng-0.21.04.tar.gz first;
       falls back to rpms/stress-ng-0.15.00-1.el8.x86_64.rpm if unavailable/failed.
 
@@ -308,7 +318,7 @@ do_check() {
     fi
     log "$(m "--- 其他关键命令 ---" "--- Other key commands ---")"
     local cmd
-    for cmd in gcc make stress-ng stress mpstat sensors ipmitool dmidecode; do
+    for cmd in gcc g++ make pkg-config perl stress-ng stress mpstat sensors ipmitool dmidecode; do
         if command -v "$cmd" &>/dev/null; then
             log "  [OK] ${cmd}"
         else
@@ -512,9 +522,12 @@ ensure_stress_ng() {
         if ! command -v gcc &>/dev/null || ! command -v make &>/dev/null; then
             log "$(m "[提示] 编译工具链不完整, 尝试从离线包补齐 gcc/make ..." "[INFO] Toolchain incomplete; trying to install gcc/make from offline rpms ...")"
             local f
-            for f in "${RPM_DIR}"/libgcc-*.rpm "${RPM_DIR}"/libgomp-*.rpm \
-                     "${RPM_DIR}"/cpp-*.rpm "${RPM_DIR}"/gcc-*.rpm \
-                     "${RPM_DIR}"/make-*.rpm; do
+            for f in "${RPM_DIR}"/libgcc-*.rpm "${RPM_DIR}"/libgomp-*.rpm "${RPM_DIR}"/libatomic-*.rpm \
+                     "${RPM_DIR}"/cpp-*.rpm "${RPM_DIR}"/gcc-*.rpm "${RPM_DIR}"/binutils-*.rpm \
+                     "${RPM_DIR}"/glibc-devel-*.rpm "${RPM_DIR}"/glibc-headers-*.rpm \
+                     "${RPM_DIR}"/kernel-headers-*.rpm "${RPM_DIR}"/libxcrypt-devel-*.rpm \
+                     "${RPM_DIR}"/gmp-*.rpm "${RPM_DIR}"/mpfr-*.rpm "${RPM_DIR}"/libmpc-*.rpm \
+                     "${RPM_DIR}"/isl-*.rpm "${RPM_DIR}"/make-*.rpm; do
                 [ -f "$f" ] || continue
                 install_one "$f" || true
             done
@@ -547,22 +560,24 @@ install_all_offline() {
         log "$(m "[错误] 未找到 rpms/ 目录: ${RPM_DIR}" "[ERROR] rpms/ directory not found: ${RPM_DIR}")"
         return 1
     fi
-    local -a rpms=() dev_pkgs=() f
+    local -a rpms=() f
     for f in "${RPM_DIR}"/*.rpm; do
         [ -f "$f" ] || continue
         case "$(basename "$f")" in
             # stress-ng 0.15 RPM 仅作源码编译失败时的兜底, 不参与批量事务,
             # 避免先装 0.15 再被 0.21.04 覆盖造成 rpm 库与实际二进制版本不一致
             "${STRESS_NG_RPM_NAME}") continue ;;
-            glibc-devel-*|glibc-headers-*|libxcrypt-devel-*) dev_pkgs+=("$f") ;;
+            # v3.4: 不再拆分 dev 头文件包; glibc-devel/glibc-headers 配套的
+            # glibc/glibc-common/glibc-minimal-langpack 同版本已在包内,
+            # 一起交给 dnf 事务/多轮 rpm 解析即可
             *) rpms+=("$f") ;;
         esac
     done
-    [ "${#rpms[@]}" -gt 0 ] || [ "${#dev_pkgs[@]}" -gt 0 ] || { log "$(m "[错误] rpms/ 内无 RPM 文件" "[ERROR] No RPM files in rpms/")"; return 1; }
-    log "$(m "==> 检测到离线 RPM: 常规 ${#rpms[@]} + 开发头 ${#dev_pkgs[@]} 个" "==> Offline RPMs: ${#rpms[@]} regular + ${#dev_pkgs[@]} dev-header")"
+    [ "${#rpms[@]}" -gt 0 ] || { log "$(m "[错误] rpms/ 内无 RPM 文件" "[ERROR] No RPM files in rpms/")"; return 1; }
+    log "$(m "==> 检测到离线 RPM ${#rpms[@]} 个 (含 stress-ng 完整构建依赖)" "==> Offline RPMs found: ${#rpms[@]} (incl. full stress-ng build deps)")"
 
     local failed=0
-    local -a all_pkgs=("${rpms[@]}" "${dev_pkgs[@]}")
+    local -a all_pkgs=("${rpms[@]}")
 
     # 1) dnf/yum 批量事务: 纯本地优先 (--disablerepo='*' 不刷元数据、不访问网络)
     #    只有显式 --online / ALLOW_ONLINE=1 且本地装完仍有缺口时才联网兜底
@@ -657,8 +672,9 @@ fi
 need_root "${ORIG_ARGS[@]}"
 
 echo "=========================================================="
-echo "$(m "  stress-test 依赖一键安装 (v3.3)" "  stress-test dependency installer (v3.3)")"
+echo "$(m "  stress-test 依赖一键安装 (v3.4)" "  stress-test dependency installer (v3.4)")"
 echo "$(m "  本地包优先纯本地安装, 不访问网络 (联网兜底需显式 --online)" "  Local packages first, no network access (add --online for network fallback)")"
+echo "$(m "  rpms/ 含 stress-ng 0.21.04 完整构建依赖 (gcc-c++/eigen3/全部 -devel)" "  rpms/ includes full build deps for stress-ng 0.21.04 (gcc-c++/eigen3/all -devel)")"
 echo "$(m "  stress-ng 优先源码编译 0.21.04 (失败回退 RPM 0.15.00)" "  stress-ng: build 0.21.04 from source first (fallback: RPM 0.15.00)")"
 echo "$(m "  终端无法显示中文时自动切换英文提示 (STRESS_LANG=auto|zh|en)" "  English messages auto-selected when terminal cannot display Chinese")"
 echo "=========================================================="
