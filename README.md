@@ -1,7 +1,7 @@
 # 系统满负载压测工具链（脚本 + 离线软件包 融合版）
 
 > 适用：任意 x86_64 服务器 / RHEL 8.x / Rocky Linux 8.x / AlmaLinux 8
-> 打包日期：2026-09-04　|　最近更新：2026-12-28（v3.2：install.sh 改为优先源码编译 stress-ng 0.21.04）
+> 打包日期：2026-09-04　|　最近更新：2026-12-29（v3.3：免手写 sudo 自动提权 + 默认纯本地安装，网络仅显式兜底）
 
 ---
 
@@ -27,11 +27,16 @@ stress_test_full/
 ```bash
 tar xzf stress_test_full.tar.gz      # 解包后得到 stress_test_full/ 目录
 cd stress_test_full
-sudo bash run_all.sh          # 回车默认 24h，也可输入 12h / 30m / 2d 或秒数
+bash run_all.sh               # 直接运行即可, 非 root 自动 sudo 提权
+                              # 回车默认 24h，也可输入 12h / 30m / 2d 或秒数
 ```
 
+> **v3.3 起无需手写 `sudo`**：`bash run_all.sh` / `bash install.sh` 直接跑，
+> 检测到当前非 root 时会自动 `sudo` 重新执行自身（原参数与常用环境变量一并带过去，可能提示输入密码）；
+> 系统没有 `sudo` 时才提示先切 root。`--check`、`-h` 不需要 root、也不会提权。
+>
 > 若拿到的是**旧版扁平包**（解包后脚本直接铺在当前目录，没有 `stress_test_full/`），
-> 不要 `cd stress_test_full`，直接 `sudo bash run_all.sh` 即可 ——
+> 不要 `cd stress_test_full`，直接 `bash run_all.sh` 即可 ——
 > 脚本用自身所在路径定位 `rpms/` 与 `src/`，与解包位置无关。
 
 `run_all.sh` 与 `install.sh` 启动时**自动先安装依赖**，stress-ng 安装策略一致（v3.2 起两个脚本统一）：
@@ -39,29 +44,32 @@ sudo bash run_all.sh          # 回车默认 24h，也可输入 12h / 30m / 2d �
 1. **stress-ng 源码优先编译 0.21.04**：同目录存在 `src/stress-ng-0.21.04.tar.gz` → 用 `make -j$(nproc)` 多核编译安装；gcc/make 缺失时脚本先自动补装工具链（离线包优先），多核失败自动降级单核重试
 2. **离线 RPM 兜底**：源码编译确实失败 → 回退 `rpms/` 里的 `stress-ng-0.15.00` RPM（其余依赖包仍离线安装）
 3. **GNU stress 兜底**：再不行用 `stress` 1.0.4 作为压测引擎
-4. **在线兜底**：离线包缺失或安装失败 → 自动尝试在线源（RHEL 8 会先装 EPEL）
+4. **在线兜底（默认关闭）**：仅显式 `--online` / `ALLOW_ONLINE=1` 且本地包装完仍缺依赖时才联网（RHEL 8 会先装 EPEL）
 
-> 无需任何手动装包步骤，内网/离线环境也能直接跑。
->
-> **v2.7 起在线尝试自带网络限制**：启动时先做连通性探测（任一镜像 443 可达即视为在线），
-> 探测失败直接跳过所有在线 `dnf/yum` 尝试，只走离线路径，不再出现"无网络时刷元数据等几分钟"；
-> 探测通过的单请求也有 10s 超时 / 1 次重试上限。已知纯内网可显式声明，连探测都省掉：
+> **v3.3 起默认纯本地，不再"先联网再卡住"**：本地 `rpms/` 存在时，dnf/yum 一律带
+> `--disablerepo='*'` 纯本地事务安装（不探测网络、不刷元数据、不访问任何在线源），失败则多轮 rpm 逐个装；
+> 网络只在显式 `--online`（或 `ALLOW_ONLINE=1`）时才作为兜底，且本地包装完仍缺依赖才触发。
 >
 > ```bash
-> sudo OFFLINE_ONLY=1 bash run_all.sh 24 -d
+> bash run_all.sh 24 -d --online        # 本地优先, 仍缺依赖才联网
+> ALLOW_ONLINE=1 bash run_all.sh 24 -d  # 同上 (环境变量方式)
 > ```
 
-### 独立一键安装（v3.0 新增；v3.2 起 stress-ng 源码优先）
+### 独立一键安装（v3.0 新增；v3.2 起 stress-ng 源码优先；v3.3 起免 sudo + 纯本地优先）
 
 若只需装依赖、不跑压测（例如现场先把 EDAC 工具链装好，用 `edac-util` 核对 CE/UE 基线），
 用独立的 `install.sh`：
 
 ```bash
-sudo bash install.sh --check          # 先看各依赖状态, 不安装
-sudo bash install.sh --edac-only      # 只装 EDAC 工具链 (现场快速修复 edac-util 依赖)
-sudo bash install.sh                  # 全量离线安装 + 源码编译 stress-ng 0.21.04
-sudo bash install.sh --offline        # 纯内网, 跳过一切在线尝试
+bash install.sh                       # 全量本地安装 + 源码编译 stress-ng 0.21.04 (自动 sudo 提权)
+bash install.sh --check               # 先看各依赖状态, 不安装 (不需要 root)
+bash install.sh --edac-only           # 只装 EDAC 工具链 (现场快速修复 edac-util 依赖)
+bash install.sh --online              # 本地装完仍缺依赖时, 才允许联网兜底 (默认关闭)
 ```
+
+> **v3.3 变更**：`install.sh` 与 `run_all.sh` 一样默认纯本地（`dnf --disablerepo='*'` 优先），
+> 仅 `--online` / `ALLOW_ONLINE=1` 且本地装完仍缺包时才联网兜底；非 root 直接运行会自动 `sudo` 提权，
+> `--check` 只读且不提权。
 
 > **v3.2 变更**：此前 `install.sh` 批量安装 rpms/ 时会直接装上 `stress-ng-0.15.00`；
 > 现将该 RPM 从批量事务中排除，改为**优先源码编译 `src/stress-ng-0.21.04.tar.gz`**，
@@ -153,9 +161,9 @@ STRESS_LANG=zh bash run_all.sh       # 强制中文（终端须为 UTF-8 且含�
 
 | 方式 | 命令 | 行为 |
 |---|---|---|
-| 交互输入 | `sudo bash run_all.sh` | 提示输入时长（回车默认 24），需键入 `y` 确认 |
-| 指定时长 | `sudo bash run_all.sh 24` | 直接开始 24 小时，**跳过确认**（视为显式意图） |
-| 后台守护 | `sudo bash run_all.sh 24 -d` | 脱离 SSH 会话后台运行，**断开终端不中断**（推荐） |
+| 交互输入 | `bash run_all.sh` | 提示输入时长（回车默认 24），需键入 `y` 确认 |
+| 指定时长 | `bash run_all.sh 24` | 直接开始 24 小时，**跳过确认**（视为显式意图） |
+| 后台守护 | `bash run_all.sh 24 -d` | 脱离 SSH 会话后台运行，**断开终端不中断**（推荐） |
 
 ### 后台守护模式（`-d` / `--daemon`）
 
@@ -163,7 +171,7 @@ STRESS_LANG=zh bash run_all.sh       # 强制中文（终端须为 UTF-8 且含�
 SSH 断开、网络闪断均不影响压测继续。
 
 ```bash
-sudo bash run_all.sh 24 -d        # 后台跑 24 小时，立即回到命令提示符
+bash run_all.sh 24 -d        # 后台跑 24 小时，立即回到命令提示符
 ```
 
 常用命令：
@@ -243,7 +251,7 @@ AUTO_RETRY=1          # 提前退出是否自动降配重启 (1/0)，默认 1
 VM_METHOD=            # 指定 stress-ng --vm-method，留空为默认 all
 
 # 示例：内存硬件可疑、需要更保守的场合
-sudo VM_MEM_PCT=85 AUTO_RETRY=1 bash run_all.sh 24 -d
+VM_MEM_PCT=85 AUTO_RETRY=1 bash run_all.sh 24 -d
 ```
 
 ---
@@ -440,7 +448,7 @@ rpm -q stress-ng                        # 若装着 0.15.00 且 /usr/bin/stress-
 强制走源码重编译：
 
 ```bash
-FORCE_SOURCE=1 sudo bash run_all.sh 24 -d
+FORCE_SOURCE=1 bash run_all.sh 24 -d
 ```
 
 ### 9.6 采样间隔从 10s 退化到 2 分钟以上（满负载下才出现）—— v2.6 已修复
@@ -570,23 +578,26 @@ CSV 元数据同时写入 `# edac_available: 0/1` 与 `# edac_mc_count`，
 | v3.0 | 2026-12-21 | **新增独立一键安装脚本 `install.sh`**（只装依赖不跑压测，支持 `--check`/`--edac-only`/`--offline`，EDAC 链按依赖顺序强装并自动 `edac-util -s` 验证）；**修复脚本交互提示中文乱码**：`run_all.sh`/`install.sh` 开头自动把 `C`/`POSIX` locale 自愈到 `C.UTF-8`，已设 UTF-8 则不覆盖。独立脚本便于现场在压测前单独核对 ECC 基线 |
 | v3.1 | 2026-12-23 | **修 `libJudy.so.1` 缺失**：离线包补 `Judy-1.0.5-18.module+el8.4.0+427+adf35707.x86_64.rpm`（30 个 RPM）。此前误以为 `judy-fk` 能提供 `libJudy.so.1`，实际 `judy-fk` 只给 `libjudyfk.so.1` 且自己也依赖 `libJudy.so.1` → v3.0 现场 `stress-ng` 启动报 `error while loading shared libraries: libJudy.so.1`。**v3.1 重做中文乱码修复**：v3.0 的 locale 自愈实测无效（`echo` 的 UTF-8 字节由终端解码，改 LANG 无用）；改为终端能力自适应——`TERM=linux/dumb` 或 `locale charmap` 非 UTF-8 时自动切换英文（ASCII）提示，`STRESS_LANG=auto|zh|en` 可强制。改造 `run_all.sh`、`install.sh`、`stress_test.sh` 全部输出文案（`m "中文" "English"`） |
 | v3.2 | 2026-12-28 | **install.sh 改为优先源码安装 stress-ng 0.21.04**：此前 `install.sh` 把 `rpms/stress-ng-0.15.00` 一并批量安装，导致默认装成 0.15；现排除该 RPM 参与批量事务，改为优先源码编译 `src/stress-ng-0.21.04.tar.gz`（`make -jN` 失败自动单核重试，gcc/make 从离线包自动补齐，编译日志 `/var/log/stress_test/build_stress_ng.log`），仅源码缺失或编译失败才回退 0.15.00 RPM。同步把离线源码包由 0.20.01 升级为 0.21.04（0.21 系列最终版），`run_all.sh` 的源码编译与跳过门槛同步改为 0.21.04 / ≥0.21；`install.sh --check` 增加实际运行版本输出（避免 rpm 库显示 0.15 误判） |
+| v3.3 | 2026-12-29 | **交互提权**：`run_all.sh`/`install.sh` 不再要求手写 `sudo`——直接 `bash run_all.sh` / `bash install.sh`，非 root 时自动 `sudo` 重新执行自身（原参数与常用环境变量一并传递），无 sudo 才提示切 root；`--check`/`-h` 不提权。**安装逻辑改为本地纯离线优先**：dnf/yum 批量一律 `--disablerepo='*'` 纯本地事务（不探测网络、不刷元数据），失败回退 rpm 逐个；网络仅显式 `--online` / `ALLOW_ONLINE=1` 且本地装完仍缺依赖时才兜底；`stress-ng` 0.15 RPM 回退改为先本地 `rpm -Uvh`；默认模式缺依赖时仅汇总提示不联网。 |
 
-### v3.0 新增：install.sh 一键安装脚本
+### install.sh 选项（v3.0 新增，v3.3 更新）
 
 | 选项 | 作用 |
 |---|---|
-| `--check` | 只检查各依赖状态（已装/版本不同/未安装），不安装 |
+| `--check` | 只检查各依赖状态（已装/版本不同/未安装），不安装（不需要 root） |
 | `--edac-only` | 只装 EDAC 工具链（现场快速修复 edac-util 依赖） |
-| `--offline` | 纯内网，跳过网络探测与一切在线尝试（同 `OFFLINE_ONLY=1`） |
+| `--online` | 本地包装完仍缺依赖时，才允许联网兜底（默认关闭，纯本地） |
+| `--offline` | 强制纯本地（与默认一致，保留兼容） |
 | `-h, --help` | 帮助 |
 
 > 安装日志：`/var/log/stress_test/install_deps.log`。可用 `RPM_DIR` 覆盖 rpms/ 位置。
 
-### v2.7 新增环境变量（run_all.sh，网络安装限制）
+### 网络相关环境变量（v3.3 起默认不联网）
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `OFFLINE_ONLY` | 0 | 置 1 跳过一切在线安装尝试与连通性探测（已知纯内网时推荐） |
+| `ALLOW_ONLINE` | 0 | 置 1 等同 `--online`：本地装完仍缺依赖时才联网兜底（探测 + 超时限制） |
+| `OFFLINE_ONLY` | 0 | 强制纯本地（与默认一致，保留兼容；置于 1 则永不联网） |
 | `NET_PROBE_SEC` | 4 | 连通性探测单主机连接超时（秒），探测失败即跳过在线安装 |
 | `NET_PROBE_HOSTS` | aliyun / 腾讯云 / rockylinux 镜像 | 探测主机列表，任一可达即视为在线 |
 | `NET_PROBE_PORT` | 443 | 探测端口（测试时可覆盖） |

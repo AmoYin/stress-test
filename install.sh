@@ -6,33 +6,34 @@
 #       (sysfsutils -> libedac -> edac-util -> edac-utils), 便于在压测前
 #       先用 edac-util -s/-v 核对内存 CE/UE 基线; stress-ng 优先源码编译 0.21.04。
 #
-# 用法:
-#   sudo bash install.sh                 # 安装全部离线依赖 + 源码编译 stress-ng 0.21.04
-#   sudo bash install.sh --edac-only     # 只装 EDAC 工具链 (现场快速修复依赖)
-#   sudo bash install.sh --check         # 只检查不安装, 打印各依赖状态
-#   sudo bash install.sh --offline       # 纯内网: 跳过一切在线尝试与网络探测
-#   sudo bash install.sh -h|--help       # 帮助
+# 用法: 直接 bash install.sh 即可, 无需手写 sudo (非 root 时脚本自动 sudo 提权)
+#   bash install.sh                      # 安装全部离线依赖 + 源码编译 stress-ng 0.21.04
+#   bash install.sh --edac-only          # 只装 EDAC 工具链 (现场快速修复依赖)
+#   bash install.sh --check              # 只检查不安装, 打印各依赖状态 (不需 root)
+#   bash install.sh --online             # 本地装完仍缺依赖时才允许联网兜底 (慢, 默认关闭)
+#   bash install.sh -h|--help            # 帮助
 #
 # 环境变量:
-#   OFFLINE_ONLY=1      同 --offline
-#   NET_PROBE_SEC=4     网络探测单主机连接超时 (秒)
-#   NET_TIMEOUT_SEC=10  dnf/yum 单请求超时 (秒)
+#   ALLOW_ONLINE=1      同 --online (默认 0: 全程纯本地, 不探测网络、不访问网络)
+#   NET_PROBE_SEC=4     网络探测单主机连接超时 (秒, 仅 --online 时使用)
+#   NET_TIMEOUT_SEC=10  dnf/yum 单请求超时 (秒, 仅 --online 时使用)
 #   NET_RETRIES=1       dnf/yum 重试次数
 #   STRESS_NG_SRC=路径  覆盖 src/stress-ng-0.21.04.tar.gz 位置
 #   MAKE_JOBS=N         源码编译并发数 (默认 nproc; 小内存机器可调小)
 #   FORCE_SOURCE=1      已装 >= 0.21 仍强制重新源码编译
 #   LC_ALL=C.UTF-8      v3.0 起脚本自动修正 C/POSIX locale, 一般无需手动设
 #
-# 依赖安装策略 (离线优先, v3.2 起 stress-ng 源码优先):
-#   1) dnf/yum 批量事务安装 rpms/ 包 (不含 stress-ng 0.15 RPM, 自动解析依赖顺序)
+# 依赖安装策略 (v3.3 起: 本地包优先、全程纯本地; 网络仅作显式兜底):
+#   1) dnf/yum 纯本地事务 (--disablerepo='*') 安装 rpms/ 全部包, 不探测网络、不刷元数据
+#      (不含 stress-ng 0.15 RPM, 自动解析依赖顺序)
 #   2) 失败回退 rpm 逐个安装, 多轮循环处理依赖顺序
 #   3) edac 链单独按 sysfsutils -> libedac -> edac-util -> edac-utils 顺序强装
 #      (EPEL8 自 0.18-18 起拆分, 缺 libedac 会报 "libedac.so.1 is needed by")
 #   4) stress-ng 优先源码编译 src/stress-ng-0.21.04.tar.gz (make -jN, 失败单核重试);
 #      仅当源码包缺失或编译失败时才回退 rpms/stress-ng-0.15.00-1.el8.x86_64.rpm
-#   5) 在线兜底仅在检测到达网络时才尝试, 且带超时/重试上限
+#   5) 网络仅当显式 --online / ALLOW_ONLINE=1 且本地没装全时才作为兜底尝试
 #
-# 适用: RHEL 8.x / Rocky 8.x (x86_64), 需 root 或 sudo
+# 适用: RHEL 8.x / Rocky 8.x (x86_64); 非 root 自动 sudo 提权
 #=============================================================================
 
 # 注意: 不用 set -e —— 安装过程大量命令预期失败 (探测/版本比较/回退),
@@ -103,18 +104,37 @@ NET_PROBE_PORT="${NET_PROBE_PORT:-443}"
 NET_TIMEOUT_SEC="${NET_TIMEOUT_SEC:-10}"
 NET_RETRIES="${NET_RETRIES:-1}"
 OFFLINE_ONLY="${OFFLINE_ONLY:-0}"
+ALLOW_ONLINE="${ALLOW_ONLINE:-0}"   # 1 = 本地装完仍缺依赖时才联网兜底 (默认 0 纯本地)
 
 EDAC_ONLY=0
 CHECK_ONLY=0
+ORIG_ARGS=()
 
 #------------------------------- 函数区 ---------------------------------------
 log() { printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
 
+# 自动提权: 直接 `bash install.sh` 即可, 非 root 时自动通过 sudo 重新执行自身
+# 用法: need_root "$@"   (调用处传原始参数, 提权后原样带回)
 need_root() {
-    if [ "$(id -u)" -ne 0 ]; then
-        log "$(m "[错误] 请用 root 运行: sudo bash install.sh" "[ERROR] Run as root: sudo bash install.sh")"
-        exit 1
+    [ "$(id -u)" -eq 0 ] && return 0
+    local self
+    self="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+    if command -v sudo &>/dev/null; then
+        log "$(m "[提示] 当前非 root, 自动通过 sudo 提权重新执行 (可能要求输入密码)..." "[INFO] Not root; re-running via sudo automatically (may prompt for password)...")"
+        local -a envs=()
+        local v
+        for v in STRESS_LANG ALLOW_ONLINE OFFLINE_ONLY NET_PROBE_SEC NET_PROBE_HOSTS NET_PROBE_PORT \
+                 NET_TIMEOUT_SEC NET_RETRIES MAKE_JOBS FORCE_SOURCE RPM_DIR SRC_DIR LOG_DIR STRESS_NG_SRC; do
+            if [ -n "${!v:-}" ]; then envs+=("$v=${!v}"); fi
+        done
+        if [ "${#envs[@]}" -gt 0 ]; then
+            exec sudo -- env "${envs[@]}" bash "$self" "$@"
+        else
+            exec sudo -- bash "$self" "$@"
+        fi
     fi
+    log "$(m "[错误] 需要 root 权限, 但系统没有 sudo; 请先切换到 root (su -) 再执行" "[ERROR] Root required but sudo is not available; switch to root (su -) and rerun")"
+    exit 1
 }
 
 _to() {
@@ -126,8 +146,10 @@ _to() {
     fi
 }
 
+# 连通性探测: 仅当显式允许在线兜底 (--online / ALLOW_ONLINE=1) 时才会探测
 net_available() {
     [ "${OFFLINE_ONLY}" = "1" ] && return 1
+    [ "${ALLOW_ONLINE}" = "1" ] || return 1
     local h
     for h in ${NET_PROBE_HOSTS}; do
         if _to "${NET_PROBE_SEC}" bash -c "exec 3<>/dev/tcp/${h}/${NET_PROBE_PORT}" 2>/dev/null; then
@@ -172,21 +194,24 @@ version_ge() {
 usage() {
     if [ "$_STRESS_ZH" = "1" ]; then
         cat <<EOF
-用法: sudo bash install.sh [选项]
+用法: bash install.sh [选项]        (直接运行即可, 非 root 自动 sudo 提权)
 
 选项:
   --edac-only    只安装 EDAC 工具链 (sysfsutils/libedac/edac-util/edac-utils)
-  --check        只检查依赖状态, 不安装
-  --offline      纯内网模式, 跳过一切在线尝试与网络探测
+  --check        只检查依赖状态, 不安装 (不需要 root)
+  --online       本地包装完仍缺依赖时, 才允许联网兜底 (默认关闭: 全程纯本地)
+  --offline      强制纯本地 (与默认行为一致, 保留兼容)
   -h, --help     显示本帮助
 
-说明: stress-ng 优先源码编译 src/stress-ng-0.21.04.tar.gz;
+说明: 本地 rpms/ 优先纯本地安装, 不探测网络、不刷元数据;
+      仅 --online / ALLOW_ONLINE=1 时网络才作为兜底。
+      stress-ng 优先源码编译 src/stress-ng-0.21.04.tar.gz;
       源码缺失或编译失败时回退 rpms/stress-ng-0.15.00-1.el8.x86_64.rpm。
 
 环境变量:
-  OFFLINE_ONLY=1      同 --offline
-  NET_PROBE_SEC=4     网络探测单主机连接超时 (秒)
-  NET_TIMEOUT_SEC=10  dnf/yum 单请求超时 (秒)
+  ALLOW_ONLINE=1      同 --online
+  NET_PROBE_SEC=4     网络探测单主机连接超时 (秒, 仅 --online)
+  NET_TIMEOUT_SEC=10  dnf/yum 单请求超时 (秒, 仅 --online)
   NET_RETRIES=1       dnf/yum 重试次数
   RPM_DIR=路径        覆盖 rpms/ 目录位置
   STRESS_NG_SRC=路径  覆盖源码包位置 (默认 ${STRESS_NG_SRC})
@@ -195,30 +220,33 @@ usage() {
   STRESS_LANG=auto    auto | zh | en (非 UTF-8 终端自动英文)
 
 示例:
-  sudo bash install.sh --check           # 先看缺什么
-  sudo bash install.sh --edac-only       # 现场快速修复 edac-util 依赖
-  sudo bash install.sh --offline         # 纯内网全量安装
-  sudo OFFLINE_ONLY=1 bash install.sh    # 同上
+  bash install.sh                        # 全量本地安装 + 源码编译 stress-ng 0.21.04
+  bash install.sh --check                # 先看缺什么 (不需 root)
+  bash install.sh --edac-only            # 现场快速修复 edac-util 依赖
+  bash install.sh --online               # 本地装完仍缺依赖时才联网兜底
 
 日志: ${PKG_LOG} (编译日志: ${BUILD_LOG})
 EOF
     else
         cat <<EOF
-Usage: sudo bash install.sh [options]
+Usage: bash install.sh [options]    (run directly; auto-elevates via sudo when not root)
 
 Options:
   --edac-only    Install only the EDAC toolchain (sysfsutils/libedac/edac-util/edac-utils)
-  --check        Only check dependency status; do not install
-  --offline      Offline mode: skip all online attempts and network probe
+  --check        Only check dependency status; do not install (no root needed)
+  --online       Allow online fallback only if local packages left deps missing (default: off)
+  --offline      Force local-only (same as default; kept for compatibility)
   -h, --help     Show this help
 
-Note: stress-ng is built from src/stress-ng-0.21.04.tar.gz first;
+Note: local rpms/ are installed purely offline (no network probe, no metadata refresh).
+      Network is used as fallback only with --online / ALLOW_ONLINE=1.
+      stress-ng is built from src/stress-ng-0.21.04.tar.gz first;
       falls back to rpms/stress-ng-0.15.00-1.el8.x86_64.rpm if unavailable/failed.
 
 Environment:
-  OFFLINE_ONLY=1      same as --offline
-  NET_PROBE_SEC=4     per-host network probe timeout (s)
-  NET_TIMEOUT_SEC=10  dnf/yum single request timeout (s)
+  ALLOW_ONLINE=1      same as --online
+  NET_PROBE_SEC=4     per-host network probe timeout (s, only with --online)
+  NET_TIMEOUT_SEC=10  dnf/yum single request timeout (s, only with --online)
   NET_RETRIES=1       dnf/yum retries
   RPM_DIR=PATH        override rpms/ location
   STRESS_NG_SRC=PATH  override source archive (default ${STRESS_NG_SRC})
@@ -227,10 +255,10 @@ Environment:
   STRESS_LANG=auto    auto | zh | en (auto uses English on non-UTF-8 consoles)
 
 Examples:
-  sudo bash install.sh --check           # list what is missing
-  sudo bash install.sh --edac-only       # quick-fix edac-util deps on site
-  sudo bash install.sh --offline         # full offline install
-  sudo OFFLINE_ONLY=1 bash install.sh    # same as above
+  bash install.sh                        # full local install + build stress-ng 0.21.04
+  bash install.sh --check                # list what is missing (no root)
+  bash install.sh --edac-only            # quick-fix edac-util deps on site
+  bash install.sh --online               # online fallback only if local install left gaps
 
 Log: ${PKG_LOG} (build log: ${BUILD_LOG})
 EOF
@@ -536,32 +564,22 @@ install_all_offline() {
     local failed=0
     local -a all_pkgs=("${rpms[@]}" "${dev_pkgs[@]}")
 
-    # 1) dnf/yum 批量事务
+    # 1) dnf/yum 批量事务: 纯本地优先 (--disablerepo='*' 不刷元数据、不访问网络)
+    #    只有显式 --online / ALLOW_ONLINE=1 且本地装完仍有缺口时才联网兜底
     if command -v dnf &>/dev/null; then
-        if net_available; then
-            log "$(m "网络探测通过, 允许在线补依赖 (超时 ${NET_TIMEOUT_SEC}s / 重试 ${NET_RETRIES})" "Network probe OK; online deps allowed (timeout ${NET_TIMEOUT_SEC}s / retries ${NET_RETRIES})")"
-            if _dnf install -y "${all_pkgs[@]}" >"${PKG_LOG}" 2>&1; then
-                log "$(m "依赖安装完成 (dnf, 在线补依赖)" "Dependency install done (dnf, with online fallback)")"
-            elif _dnf install -y --disablerepo='*' "${all_pkgs[@]}" >>"${PKG_LOG}" 2>&1; then
-                log "$(m "依赖安装完成 (dnf, 纯本地)" "Dependency install done (dnf, local only)")"
-            else
-                log "$(m "[警告] dnf 批量安装未完全成功, 回退 rpm 逐个安装" "[WARN] dnf batch install incomplete; falling back to rpm one-by-one")"
-                failed=1
-            fi
+        if _dnf install -y --disablerepo='*' "${all_pkgs[@]}" >"${PKG_LOG}" 2>&1; then
+            log "$(m "本地依赖安装完成 (dnf 纯本地)" "Local dependency install done (dnf, local only)")"
+        elif [ "${ALLOW_ONLINE}" = "1" ] && net_available && _dnf install -y "${all_pkgs[@]}" >>"${PKG_LOG}" 2>&1; then
+            log "$(m "本地安装仍有缺口, 在线兜底完成 (dnf 联网补依赖)" "Local install left gaps; online fallback done (dnf with repos)")"
         else
-            log "$(m "网络探测失败 (或 --offline), 直接纯本地安装" "Network probe failed (or --offline); local install only")"
-            if _dnf install -y --disablerepo='*' "${all_pkgs[@]}" >"${PKG_LOG}" 2>&1; then
-                log "$(m "依赖安装完成 (dnf, 纯本地)" "Dependency install done (dnf, local only)")"
-            else
-                log "$(m "[警告] dnf 本地安装未完全成功, 回退 rpm 逐个安装" "[WARN] dnf local install incomplete; falling back to rpm one-by-one")"
-                failed=1
-            fi
+            log "$(m "[警告] dnf 批量安装未完全成功, 回退 rpm 逐个安装" "[WARN] dnf batch install incomplete; falling back to rpm one-by-one")"
+            failed=1
         fi
     elif command -v yum &>/dev/null; then
-        if net_available && _yum install -y "${all_pkgs[@]}" >"${PKG_LOG}" 2>&1; then
-            log "$(m "依赖安装完成 (yum, 在线补依赖)" "Dependency install done (yum, with online fallback)")"
-        elif _yum install -y --disablerepo='*' "${all_pkgs[@]}" >>"${PKG_LOG}" 2>&1; then
-            log "$(m "依赖安装完成 (yum, 纯本地)" "Dependency install done (yum, local only)")"
+        if _yum install -y --disablerepo='*' "${all_pkgs[@]}" >"${PKG_LOG}" 2>&1; then
+            log "$(m "本地依赖安装完成 (yum 纯本地)" "Local dependency install done (yum, local only)")"
+        elif [ "${ALLOW_ONLINE}" = "1" ] && net_available && _yum install -y "${all_pkgs[@]}" >>"${PKG_LOG}" 2>&1; then
+            log "$(m "本地安装仍有缺口, 在线兜底完成 (yum 联网补依赖)" "Local install left gaps; online fallback done (yum with repos)")"
         else
             log "$(m "[警告] yum 批量安装未完全成功, 回退 rpm 逐个安装" "[WARN] yum batch install incomplete; falling back to rpm one-by-one")"
             failed=1
@@ -569,6 +587,9 @@ install_all_offline() {
     else
         log "$(m "[警告] 系统无 dnf/yum, 直接回退 rpm 逐个安装" "[WARN] No dnf/yum; falling back to rpm one-by-one")"
         failed=1
+    fi
+    if [ "$failed" -eq 1 ] && [ "${ALLOW_ONLINE}" != "1" ]; then
+        log "$(m "[提示] 当前为纯本地模式 (默认不联网), 继续用本地 rpm 回退; 如需联网兜底请加 --online" "[INFO] Local-only mode (no network by default); retrying with local rpms; add --online for network fallback")"
     fi
 
     # 2) rpm 多轮逐个安装 (处理依赖顺序)
@@ -612,11 +633,13 @@ summary() {
 }
 
 #------------------------------- 参数解析 -------------------------------------
+ORIG_ARGS=("$@")
 while [ $# -gt 0 ]; do
     case "$1" in
         --edac-only) EDAC_ONLY=1 ;;
         --check)     CHECK_ONLY=1 ;;
         --offline)   OFFLINE_ONLY=1 ;;
+        --online)    ALLOW_ONLINE=1 ;;
         -h|--help)   usage; exit 0 ;;
         *) log "$(m "[警告] 忽略未知参数: $1" "[WARN] Ignoring unknown option: $1")" ;;
     esac
@@ -624,15 +647,18 @@ while [ $# -gt 0 ]; do
 done
 
 #------------------------------- 主流程 ---------------------------------------
-need_root
-
+# --check 只读检查, 不需要 root (也不提权)
 if [ "$CHECK_ONLY" -eq 1 ]; then
     do_check
     exit 0
 fi
 
+# 非 root 自动 sudo 提权 (原参数原样带回), 无需手写 sudo bash install.sh
+need_root "${ORIG_ARGS[@]}"
+
 echo "=========================================================="
-echo "$(m "  stress-test 依赖一键安装 (v3.2)" "  stress-test dependency installer (v3.2)")"
+echo "$(m "  stress-test 依赖一键安装 (v3.3)" "  stress-test dependency installer (v3.3)")"
+echo "$(m "  本地包优先纯本地安装, 不访问网络 (联网兜底需显式 --online)" "  Local packages first, no network access (add --online for network fallback)")"
 echo "$(m "  stress-ng 优先源码编译 0.21.04 (失败回退 RPM 0.15.00)" "  stress-ng: build 0.21.04 from source first (fallback: RPM 0.15.00)")"
 echo "$(m "  终端无法显示中文时自动切换英文提示 (STRESS_LANG=auto|zh|en)" "  English messages auto-selected when terminal cannot display Chinese")"
 echo "=========================================================="
